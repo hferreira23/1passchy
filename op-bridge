@@ -1,0 +1,628 @@
+#!/usr/bin/env bash
+#
+# op-bridge — the only path between the Omarchy shell and 1Password.
+#
+# Security contract, in order of importance:
+#
+#   1. A secret NEVER reaches the QML side. The shell process (omarchy-shell)
+#      is long-lived and unsandboxed; anything that lands in a QML property
+#      stays resident in its heap for the whole session. Every command here
+#      either returns metadata only, or pipes the secret straight into
+#      wl-copy inside this short-lived process.
+#   2. A secret NEVER appears in argv. /proc/<pid>/cmdline is world-readable
+#      for the same user, and argv is what `ps` prints. Item IDs and field
+#      names travel as arguments; values never do.
+#   3. Copies are marked --sensitive so Omarchy's own clipboard manager
+#      skips them (see shell/plugins/clipboard/capture.sh, which exits early
+#      on CLIPBOARD_STATE=sensitive). Without that flag your password would
+#      be written to the clipboard history file on disk.
+#   4. Authentication is never handled here. Unlocking is the 1Password
+#      desktop app's job via CLI desktop integration; this script only calls
+#      `op` and reports whether it worked.
+#
+# Every command prints one JSON object on stdout. Errors are JSON too, so the
+# QML side never has to parse human text.
+
+set -uo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-1passchy"
+INDEX_FILE="$STATE_DIR/index.json"
+PROBE_FILE="$STATE_DIR/probes.json"
+
+umask 077
+mkdir -p "$STATE_DIR" 2>/dev/null
+chmod 700 "$STATE_DIR" 2>/dev/null
+
+json_str() { printf '%s' "${1-}" | jq -Rs .; }
+
+fail() {
+  printf '{"ok":false,"code":%s,"error":%s}\n' "$(json_str "${2:-error}")" "$(json_str "$1")"
+  exit 1
+}
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing dependency: $1" "missing-dep"
+}
+
+require jq
+
+# Strip the [ERROR] timestamp prefix `op` puts on stderr so the panel can show
+# something a human reads.
+clean_err() {
+  sed -E 's/^\[ERROR\] [0-9\/]+ [0-9:]+ //' <<<"${1-}" | head -n 2 | tr '\n' ' ' | sed 's/ *$//'
+}
+
+# Atomic replace so a reader never sees a half-written cache. Both caches hold
+# metadata only, but both are 0600 anyway: which accounts you own is worth
+# protecting even when the passwords are not in the file.
+write_state() {
+  local target=$1 payload=$2 tmp
+  tmp=$(mktemp --tmpdir="$STATE_DIR" "$(basename "$target").XXXXXX") || return 1
+  printf '%s' "$payload" >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$target"
+}
+
+read_probes() {
+  if [[ -s "$PROBE_FILE" ]] && jq -e . "$PROBE_FILE" >/dev/null 2>&1; then
+    cat "$PROBE_FILE"
+  else
+    printf '{}'
+  fi
+}
+
+# --- status ------------------------------------------------------------------
+#
+# `op whoami` is NOT usable for this. With desktop-app integration it exits 1
+# with "account is not signed in" while real commands work fine, because the
+# session is minted per-command by the desktop app. So probe with the cheapest
+# command that actually requires auth.
+cmd_status() {
+  if ! command -v op >/dev/null 2>&1; then
+    printf '{"ok":true,"state":"missing-cli"}\n'
+    return
+  fi
+
+  local out err rc
+  err=$(mktemp) || fail "mktemp failed" "io"
+  out=$(timeout 60 op vault list --format=json 2>"$err")
+  rc=$?
+  local msg
+  msg=$(clean_err "$(cat "$err")")
+  rm -f "$err"
+
+  if [[ $rc -ne 0 ]]; then
+    printf '{"ok":true,"state":"locked","message":%s}\n' "$(json_str "$msg")"
+    return
+  fi
+
+  local vaults
+  vaults=$(jq -c '[.[] | {id, name, items}]' <<<"$out" 2>/dev/null) || vaults='[]'
+  printf '{"ok":true,"state":"unlocked","vaults":%s}\n' "$vaults"
+}
+
+# --- index -------------------------------------------------------------------
+#
+# Titles, vaults and URLs only. No field values are requested, so no secret is
+# ever written to the cache file. Still 0600 in a 0700 dir: which accounts you
+# hold is itself worth protecting.
+index_is_fresh() {
+  local ttl=$1
+  [[ -s "$INDEX_FILE" ]] || return 1
+  [[ $ttl -gt 0 ]] || return 1
+  local age now mtime
+  now=$(date +%s)
+  mtime=$(stat -c %Y "$INDEX_FILE" 2>/dev/null) || return 1
+  age=$((now - mtime))
+  [[ $age -lt $ttl ]]
+}
+
+cmd_index() {
+  local ttl=${1:-900} force=${2:-}
+  require op
+
+  if [[ "$force" != "--refresh" ]] && index_is_fresh "$ttl"; then
+    printf '{"ok":true,"cached":true,"items":%s,"probes":%s}\n' "$(cat "$INDEX_FILE")" "$(read_probes)"
+    return
+  fi
+
+  # A forced refresh is the user saying "the vault changed", and an item can
+  # gain or lose a one-time password. Drop what we think we know about fields.
+  [[ "$force" == "--refresh" ]] && rm -f "$PROBE_FILE"
+
+  local out err rc
+  err=$(mktemp) || fail "mktemp failed" "io"
+  out=$(timeout 120 op item list --format=json 2>"$err")
+  rc=$?
+  local msg
+  msg=$(clean_err "$(cat "$err")")
+  rm -f "$err"
+
+  if [[ $rc -ne 0 ]]; then
+    # A stale index still beats an empty panel — hand it back and say so.
+    if [[ -s "$INDEX_FILE" ]]; then
+      printf '{"ok":true,"cached":true,"stale":true,"message":%s,"items":%s,"probes":%s}\n' \
+        "$(json_str "$msg")" "$(cat "$INDEX_FILE")" "$(read_probes)"
+      return
+    fi
+    fail "${msg:-op item list failed}" "op-failed"
+  fi
+
+  local items
+  items=$(jq -c '
+    [ .[] | {
+        id:    .id,
+        title: (.title // ""),
+        vault: (.vault.name // ""),
+        vaultId: (.vault.id // ""),
+        sub:   (.additional_information // ""),
+        cat:   (.category // ""),
+        up:    (.updated_at // ""),
+        url:   (((.urls // []) | map(select(.primary == true)) | first | .href) // ((.urls // []) | first | .href) // "")
+      } ]' <<<"$out" 2>/dev/null)
+
+  [[ -n "$items" ]] || fail "could not parse op item list output" "parse"
+
+  write_state "$INDEX_FILE" "$items" || fail "could not write the index cache" "io"
+
+  printf '{"ok":true,"cached":false,"items":%s,"probes":%s}\n' "$items" "$(read_probes)"
+}
+
+# --- probe -------------------------------------------------------------------
+#
+# Which actions does this item support? `op item list` carries no field
+# information and the bulk form aborts on the first item that lacks the field
+# ("unable to process element 1: item ... doesn't have any fields of the
+# following types"), so this is per-item and lazy.
+#
+# `op item get --format=json` does return field values. They are piped
+# straight into jq, which selects id/label/type/purpose and never .value, so
+# the values die with this pipeline and never cross back into QML.
+cmd_probe() {
+  local id=${1:-} force=${2:-}
+  [[ -n "$id" ]] || fail "probe needs an item id" "usage"
+
+  # Answered before, and the answer is metadata that only changes when the item
+  # is edited. Serving it from cache is what lets the TOTP zone appear on a row
+  # the moment the panel opens instead of ~3s after you land on it.
+  if [[ "$force" != "--refresh" ]]; then
+    local hit
+    hit=$(read_probes | jq -c --arg id "$id" '.[$id] // empty' 2>/dev/null)
+    if [[ -n "$hit" ]]; then
+      printf '%s\n' "$(jq -c '. + {ok: true, cached: true}' <<<"$hit")"
+      return
+    fi
+  fi
+
+  require op
+
+  local out err rc
+  err=$(mktemp) || fail "mktemp failed" "io"
+  out=$(timeout 60 op item get "$id" --format=json 2>"$err")
+  rc=$?
+  local msg
+  msg=$(clean_err "$(cat "$err")")
+  rm -f "$err"
+
+  [[ $rc -eq 0 ]] || fail "${msg:-op item get failed}" "op-failed"
+
+  local parsed
+  parsed=$(jq -c --arg now "$(date +%s)" '
+    [ .fields[]? | {id, label, type, purpose} ] as $f
+    | {
+        ok: true,
+        at: ($now | tonumber),
+        id: .id,
+        title: (.title // ""),
+        vault: (.vault.name // ""),
+        passwordRef: (
+          ($f | map(select(.purpose == "PASSWORD")) | first | .id)
+          // ($f | map(select(.type == "CONCEALED")) | first | .id)
+          // ""
+        ),
+        usernameRef: (
+          ($f | map(select(.purpose == "USERNAME")) | first | .id)
+          // ""
+        ),
+        hasOtp: (($f | map(select(.type == "OTP")) | length) > 0)
+      }' <<<"$out" 2>/dev/null)
+
+  [[ -n "$parsed" ]] || fail "could not parse item fields" "parse"
+
+  # Remember it. A write failure is not worth failing the probe over — the
+  # caller still gets its answer, it just costs another `op` call next time.
+  local merged
+  merged=$(read_probes | jq -c --arg id "$id" --argjson entry "$parsed" '.[$id] = $entry' 2>/dev/null)
+  [[ -n "$merged" ]] && write_state "$PROBE_FILE" "$merged"
+
+  printf '%s\n' "$parsed"
+}
+
+# --- sweep -------------------------------------------------------------------
+#
+# Probe every indexed item whose fields we do not know yet (or whose item was
+# edited after we last looked), so the "only 2FA" filter can answer for the
+# whole vault instead of only the rows the user happened to land on.
+#
+# `op item get -` accepts a JSON array of {id} stubs on stdin and returns one
+# JSON object per item, so a chunk of 25 costs one `op` invocation instead of
+# 25 (measured: ~0.57s/item bulk vs ~3.6s/item individually, and 4 parallel
+# workers bring it to ~0.21s/item). Like cmd_probe, the output is piped
+# straight into jq which keeps id/label/type/purpose and drops every value —
+# passwords and TOTP seeds die inside this pipeline.
+#
+# Output is a stream, one JSON object per line, so the panel can fill rows in
+# live: {"probe":{...}} per item, {"progress":n,"total":m} per merged batch,
+# and a final {"ok":true,...}. probes.json is rewritten after every batch, so
+# an interrupted sweep resumes where it stopped.
+SWEEP_CHUNK=25
+SWEEP_WORKERS=4
+
+cmd_sweep() {
+  require op
+
+  # One sweep at a time — a second bar instance (multi-monitor) asking again
+  # just gets told a sweep is already running.
+  exec 9>"$STATE_DIR/sweep.lock"
+  if ! flock -n 9; then
+    printf '{"ok":true,"locked":true}\n'
+    return
+  fi
+
+  [[ -s "$INDEX_FILE" ]] || fail "no index yet" "usage"
+
+  # The probe map grows past 128KB on a big vault, which is over Linux's
+  # per-argument limit (MAX_ARG_STRLEN) — so it must NEVER travel through
+  # `jq --argjson`. The file itself is the accumulator, read via --slurpfile
+  # (a file descriptor, no argv involved) and rewritten atomically per batch.
+  local pruned todo total
+  pruned=$(read_probes | jq -c --slurpfile idx "$INDEX_FILE" '
+    ([$idx[0][].id]) as $live
+    | with_entries(select(.key as $k | $live | index($k)))' 2>/dev/null) || pruned='{}'
+  [[ -n "$pruned" ]] || pruned='{}'
+  write_state "$PROBE_FILE" "$pruned"
+
+  # What needs work: never probed, or edited (updated_at) after the probe.
+  todo=$(jq -r --slurpfile prf "$PROBE_FILE" '
+    $prf[0] as $pr
+    | .[] | select(
+        (($pr[.id] // null) == null)
+        or (($pr[.id].at // 0) < ((.up // "") | sub("\\.[0-9]+"; "") | (try fromdateiso8601 catch 0)))
+      ) | .id' "$INDEX_FILE" 2>/dev/null)
+  total=$(grep -c . <<<"$todo" || true)
+  [[ -n "$todo" ]] || total=0
+
+  # No probe map in the reply — the panel seeds probes from the index call,
+  # and the streamed {"probe":...} lines cover everything swept here.
+  if [[ "$total" -eq 0 ]]; then
+    printf '{"ok":true,"done":0,"failed":0}\n'
+    return
+  fi
+
+  # Announce the workload before the first (slow) batch lands, so the panel
+  # can show "Scanning 0/N" instead of sitting silent for half a minute.
+  printf '{"progress":0,"total":%s}\n' "$total"
+
+  # A sweep killed mid-flight (shell restart, logout) never runs its EXIT
+  # trap, so orphaned work dirs from previous runs are swept up here — we
+  # hold the lock, so nothing live owns them.
+  find "$STATE_DIR" -maxdepth 1 -type d -name 'sweep.??????' -exec rm -rf {} + 2>/dev/null
+
+  # Deliberately not `local`: the EXIT trap fires after this function has
+  # returned, when a local would already be out of scope (and `set -u` would
+  # turn that into an "unbound variable" abort).
+  SWEEP_TMPDIR=$(mktemp -d --tmpdir="$STATE_DIR" sweep.XXXXXX) || fail "mktemp failed" "io"
+  trap 'rm -rf "${SWEEP_TMPDIR:-}"' EXIT
+  local tmpdir=$SWEEP_TMPDIR
+
+  # One worker: bulk-get one chunk, keep metadata only, emit each probe as a
+  # {"probe":...} line (streamed to the panel) and append the bare entry to a
+  # file the parent merges after the batch. `op item get -` only accepts "-"
+  # when stdin is a pipe, hence the cat.
+  sweep_chunk() {
+    local file=$1 out=$2
+    jq -R -n '[inputs | select(length > 0) | {id: .}]' <"$file" \
+      | timeout 300 op item get - --format=json 2>/dev/null \
+      | jq -c --arg now "$(date +%s)" '
+          [ .fields[]? | {id, label, type, purpose} ] as $f
+          | { ok: true,
+              at: ($now | tonumber),
+              id: .id,
+              title: (.title // ""),
+              vault: (.vault.name // ""),
+              passwordRef: (
+                ($f | map(select(.purpose == "PASSWORD")) | first | .id)
+                // ($f | map(select(.type == "CONCEALED")) | first | .id)
+                // ""
+              ),
+              usernameRef: (($f | map(select(.purpose == "USERNAME")) | first | .id) // ""),
+              hasOtp: (($f | map(select(.type == "OTP")) | length) > 0) }' \
+      | tee -a "$out" \
+      | sed -u 's/^/{"probe":/;s/$/}/'
+  }
+
+  local processed=0 chunkNo=0 batchFiles=() batchCount=0
+  flush_batch() {
+    [[ ${#batchFiles[@]} -gt 0 ]] || return 0
+    wait
+    local merged
+    merged=$(cat "${batchFiles[@]}" 2>/dev/null | jq -c -s --slurpfile prf "$PROBE_FILE" '
+      reduce .[] as $e ($prf[0]; .[$e.id] = $e)' 2>/dev/null)
+    [[ -n "$merged" ]] && write_state "$PROBE_FILE" "$merged"
+    processed=$((processed + batchCount))
+    printf '{"progress":%s,"total":%s}\n' "$processed" "$total"
+    batchFiles=()
+    batchCount=0
+  }
+
+  local chunkFile="" chunkLines=0 id
+  start_chunk() {
+    [[ -n "$chunkFile" && $chunkLines -gt 0 ]] || return 0
+    sweep_chunk "$chunkFile" "$tmpdir/out.$chunkNo" &
+    batchFiles+=("$tmpdir/out.$chunkNo")
+    batchCount=$((batchCount + chunkLines))
+    chunkNo=$((chunkNo + 1))
+    chunkFile=""
+    chunkLines=0
+    [[ ${#batchFiles[@]} -ge $SWEEP_WORKERS ]] && flush_batch
+    return 0
+  }
+
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    [[ -n "$chunkFile" ]] || chunkFile="$tmpdir/chunk.$chunkNo"
+    printf '%s\n' "$id" >>"$chunkFile"
+    chunkLines=$((chunkLines + 1))
+    [[ $chunkLines -ge $SWEEP_CHUNK ]] && start_chunk
+  done <<<"$todo"
+  start_chunk
+  flush_batch
+
+  # The panel already merged every probe from the streamed lines; repeating
+  # the whole (potentially 250KB+) map here would only bloat the pipe.
+  local okCount
+  okCount=$(cat "$tmpdir"/out.* 2>/dev/null | grep -c . || true)
+  printf '{"ok":true,"done":%s,"failed":%s}\n' \
+    "${okCount:-0}" "$((total - ${okCount:-0}))"
+}
+
+# --- otp-batch ---------------------------------------------------------------
+#
+# Current codes for a list of items, in ONE bulk `op` call. The OTP field in
+# `op item get --format=json` carries the current code as `.totp` next to the
+# item id, so the id→code mapping is exact (bulk `--otp` output has no usable
+# order: op dedupes stdin). jq picks `.totp` and never `.value` — the value IS
+# the TOTP seed, and it dies inside this pipeline like every other secret.
+#
+# The codes themselves cross stdout to the panel. Same exception as cmd_otp,
+# multiplied: a code is worthless within 30 seconds, a seed is forever, so
+# codes may travel and seeds may not. Output is streamed one JSON object per
+# line so codes appear as op produces them.
+cmd_otp_batch() {
+  require op
+  [[ $# -gt 0 ]] || fail "otp-batch needs at least one item id" "usage"
+
+  local stdinJson
+  stdinJson=$(printf '%s\n' "$@" | jq -R -n '[inputs | select(length > 0) | {id: .}]')
+
+  printf '%s' "$stdinJson" \
+    | timeout 120 op item get - --format=json 2>/dev/null \
+    | jq -c --unbuffered '
+        { id: .id,
+          code: (([.fields[]? | select(.type == "OTP") | .totp] | map(select(. != null)) | first) // "") }
+        | select(.code != "")'
+
+  printf '{"ok":true,"count":%s}\n' "$#"
+}
+
+# --- otp ----------------------------------------------------------------------
+#
+# The ONE command here that hands a live secret back to the caller. It exists
+# so the panel can render the code next to its countdown; everything else in
+# this script is built to avoid exactly this. Consequences, stated plainly:
+# the code lands in a QML string inside the long-lived shell process, and the
+# panel is responsible for dropping it when the row or the panel changes.
+#
+# It is never written to any cache file, and a one-time code is worthless
+# within 30 seconds, which is why this is the only value granted an exception.
+cmd_otp() {
+  local id=${1:-}
+  [[ -n "$id" ]] || fail "otp needs an item id" "usage"
+  require op
+
+  local out err rc msg
+  err=$(mktemp) || fail "mktemp failed" "io"
+  out=$(timeout 60 op item get "$id" --otp 2>"$err")
+  rc=$?
+  msg=$(clean_err "$(cat "$err")")
+  rm -f "$err"
+
+  [[ $rc -eq 0 ]] || fail "${msg:-could not generate a code}" "op-failed"
+
+  out=${out//[$'\r\n\t ']/}
+  [[ -n "$out" ]] || fail "no one-time password on that item" "empty"
+
+  printf '{"ok":true,"id":%s,"code":%s}\n' "$(json_str "$id")" "$(json_str "$out")"
+}
+
+# --- update-check ------------------------------------------------------------
+#
+# Is there a newer version of this plugin upstream? Works only when the
+# plugin directory is a git clone with an origin (which is what
+# `omarchy plugin add` produces); a hand-copied install reports not-git and
+# the panel simply never shows the indicator.
+#
+# The fetch result is cached so opening the panel does not hit the network
+# every time; the default TTL asks upstream a few times a day at most.
+UPDATE_FILE="$STATE_DIR/update.json"
+PLUGIN_DIR=$(dirname "$(realpath "$0")")
+
+cmd_update_check() {
+  local ttl=${1:-21600} force=${2:-}
+
+  if ! git -C "$PLUGIN_DIR" rev-parse --git-dir >/dev/null 2>&1 \
+    || ! git -C "$PLUGIN_DIR" remote get-url origin >/dev/null 2>&1; then
+    printf '{"ok":true,"update":false,"reason":"not-git"}\n'
+    return
+  fi
+
+  if [[ "$force" != "--refresh" && -s "$UPDATE_FILE" ]]; then
+    local age now checked
+    now=$(date +%s)
+    checked=$(jq -r '.checkedAt // 0' "$UPDATE_FILE" 2>/dev/null) || checked=0
+    age=$((now - checked))
+    if [[ $age -lt $ttl ]] && jq -e . "$UPDATE_FILE" >/dev/null 2>&1; then
+      cat "$UPDATE_FILE"
+      return
+    fi
+  fi
+
+  export GIT_TERMINAL_PROMPT=0
+  if ! timeout 30 git -C "$PLUGIN_DIR" fetch --quiet origin HEAD 2>/dev/null; then
+    # Offline is not an error worth surfacing; just report no update and let
+    # the TTL retry later.
+    printf '{"ok":true,"update":false,"reason":"fetch-failed"}\n'
+    return
+  fi
+
+  local head remote result
+  head=$(git -C "$PLUGIN_DIR" rev-parse HEAD)
+  remote=$(git -C "$PLUGIN_DIR" rev-parse FETCH_HEAD)
+
+  if [[ "$head" == "$remote" ]]; then
+    result=$(printf '{"ok":true,"update":false,"checkedAt":%s}' "$(date +%s)")
+  else
+    local count summary
+    count=$(git -C "$PLUGIN_DIR" rev-list --count "HEAD..FETCH_HEAD" 2>/dev/null) || count=0
+    if [[ "$count" -eq 0 ]]; then
+      # Diverged or local-only commits; nothing sane to fast-forward to.
+      result=$(printf '{"ok":true,"update":false,"checkedAt":%s}' "$(date +%s)")
+    else
+      summary=$(git -C "$PLUGIN_DIR" log --no-decorate --pretty='format:%s' "HEAD..FETCH_HEAD" | head -5 | jq -Rs .)
+      result=$(printf '{"ok":true,"update":true,"commits":%s,"summary":%s,"checkedAt":%s}' \
+        "$count" "$summary" "$(date +%s)")
+    fi
+  fi
+
+  write_state "$UPDATE_FILE" "$result"
+  printf '%s\n' "$result"
+}
+
+# --- update-apply ------------------------------------------------------------
+#
+# Apply the pending update via the official updater, which validates the
+# result and rolls back on failure. Detached (setsid) on purpose: merging new
+# files makes the shell reload this plugin, which destroys the panel — and
+# with it any child process it owned. A detached updater survives that.
+#
+# `--yes` skips the CLI's diff review; the consent here is the user clicking
+# the indicator they were shown. The CLI flow with the full diff remains
+# available as `omarchy plugin update <id>`.
+cmd_update_apply() {
+  local id
+  id=$(basename "$PLUGIN_DIR")
+
+  if ! command -v omarchy-plugin-update >/dev/null 2>&1; then
+    fail "omarchy-plugin-update not found" "missing-dep"
+  fi
+
+  rm -f "$UPDATE_FILE"
+  setsid --fork bash -c 'omarchy-plugin-update "$1" --yes' _ "$id" >/dev/null 2>&1
+  printf '{"ok":true,"started":true}\n'
+}
+
+# --- copy --------------------------------------------------------------------
+#
+# The secret exists only as a shell variable in this process and as bytes on
+# the pipe to wl-copy. It is never an argument, never logged, never returned.
+# The wipe timer compares a SHA-256 of what we copied against what is on the
+# clipboard later, so copying something else in the meantime cancels the wipe.
+cmd_copy() {
+  local id=${1:-} kind=${2:-} field=${3:-} wipe=${4:-0}
+  [[ -n "$id" && -n "$kind" ]] || fail "copy needs an item id and a kind" "usage"
+  require op
+  require wl-copy
+
+  local secret rc err msg
+  err=$(mktemp) || fail "mktemp failed" "io"
+
+  case "$kind" in
+  otp)
+    secret=$(timeout 60 op item get "$id" --otp 2>"$err")
+    rc=$?
+    ;;
+  password | username)
+    [[ -n "$field" ]] || field="$kind"
+    secret=$(timeout 60 op item get "$id" --fields "label=$field" --reveal 2>"$err")
+    rc=$?
+    ;;
+  *)
+    rm -f "$err"
+    fail "unknown kind: $kind" "usage"
+    ;;
+  esac
+
+  msg=$(clean_err "$(cat "$err")")
+  rm -f "$err"
+
+  if [[ $rc -ne 0 ]]; then
+    unset secret
+    fail "${msg:-op could not read that field}" "op-failed"
+  fi
+  if [[ -z "$secret" ]]; then
+    fail "that field is empty" "empty"
+  fi
+
+  printf '%s' "$secret" | wl-copy --sensitive --trim-newline
+  rc=$?
+
+  local hash
+  hash=$(printf '%s' "$secret" | sha256sum | cut -d' ' -f1)
+  unset secret
+
+  [[ $rc -eq 0 ]] || fail "wl-copy failed" "clipboard"
+
+  if [[ "$wipe" =~ ^[0-9]+$ ]] && [[ $wipe -gt 0 ]]; then
+    setsid --fork bash -c '
+      sleep "$2"
+      current=$(wl-paste --no-newline 2>/dev/null | sha256sum | cut -d" " -f1)
+      [ "$current" = "$1" ] && wl-copy --clear
+    ' _ "$hash" "$wipe" >/dev/null 2>&1
+  fi
+
+  printf '{"ok":true,"kind":%s,"wipe":%s}\n' "$(json_str "$kind")" "${wipe:-0}"
+}
+
+case "${1:-}" in
+status) cmd_status ;;
+index) cmd_index "${2:-900}" "${3:-}" ;;
+probe) cmd_probe "${2:-}" "${3:-}" ;;
+sweep) cmd_sweep ;;
+update-check) cmd_update_check "${2:-21600}" "${3:-}" ;;
+update-apply) cmd_update_apply ;;
+otp) cmd_otp "${2:-}" ;;
+otp-batch)
+  shift
+  cmd_otp_batch "$@"
+  ;;
+copy) cmd_copy "${2:-}" "${3:-}" "${4:-}" "${5:-0}" ;;
+*)
+  cat >&2 <<'USAGE'
+usage: op-bridge <command>
+
+  status                                    is `op` present and unlocked
+  index [ttlSeconds] [--refresh]            item titles/urls (no secrets)
+  probe <itemId> [--refresh]                which fields the item exposes
+  sweep                                     probe every unprobed/stale item (streams progress)
+  update-check [ttlSeconds] [--refresh]     is a newer plugin version upstream (cached)
+  update-apply                              apply the pending update via omarchy-plugin-update
+  otp <itemId>                              the current code (a live secret)
+  otp-batch <itemId...>                     current codes for many items (streams, live secrets)
+  copy <itemId> <password|username|otp> [field] [wipeSeconds]
+
+status/index/probe/otp/copy print a single JSON object; sweep and otp-batch
+stream one JSON object per line.
+USAGE
+  exit 2
+  ;;
+esac

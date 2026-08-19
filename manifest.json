@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.rafaelsantana6.1passchy",
+  "name": "1Passchy",
+  "version": "0.3.0",
+  "author": "Rafael Santana",
+  "license": "MIT",
+  "description": "Read-only 1Password access from the Omarchy bar: search items, copy password, username, or TOTP without the secret ever entering the shell process.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "1Passchy",
+    "description": "Search your 1Password vaults from the bar and copy a password, username, or one-time code.",
+    "category": "Security",
+    "aliases": [
+      "1password",
+      "1passchy",
+      "1pass",
+      "onepass",
+      "password",
+      "senha",
+      "totp",
+      "otp",
+      "vault"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "onlyOtp": true,
+      "wipeSeconds": 30,
+      "indexTtlMinutes": 15,
+      "showVault": false,
+      "maxResults": 200
+    },
+    "schema": [
+      {
+        "key": "onlyOtp",
+        "type": "boolean",
+        "label": "Only show logins with 2FA",
+        "defaultValue": true,
+        "description": "List only items that carry a one-time code. The switch in the panel (and Ctrl+2) overrides this for the current session."
+      },
+      {
+        "key": "wipeSeconds",
+        "type": "integer",
+        "label": "Clear clipboard after (seconds)",
+        "min": 0,
+        "max": 600,
+        "step": 5,
+        "defaultValue": 30,
+        "description": "How long a copied secret stays on the clipboard. 0 disables clearing. Nothing is cleared if you copied something else in the meantime."
+      },
+      {
+        "key": "indexTtlMinutes",
+        "type": "integer",
+        "label": "Item index cache (minutes)",
+        "min": 1,
+        "max": 1440,
+        "step": 5,
+        "defaultValue": 15,
+        "description": "Item titles are cached locally so the panel opens instantly. Only titles and URLs are cached, never secrets."
+      },
+      {
+        "key": "showVault",
+        "type": "boolean",
+        "label": "Show vault name",
+        "defaultValue": false,
+        "description": "Print the vault each item belongs to on its row."
+      },
+      {
+        "key": "maxResults",
+        "type": "integer",
+        "label": "Max results",
+        "min": 20,
+        "max": 1000,
+        "step": 20,
+        "defaultValue": 200,
+        "description": "How many matching rows to render at once."
+      }
+    ]
+  }
+}
