@@ -210,11 +210,154 @@ else:
         print(json.dumps(summary, indent=2))
 
 
+class _SanitizedStartupParser(argparse.ArgumentParser):
+    """Fail closed with fixed sanitized JSON on stderr without echoing raw CLI input."""
+
+    def error(self, message):
+        del message
+        print(
+            json.dumps(
+                {"ok": False, "code": "invalid-args", "error": "invalid startup benchmark arguments"},
+                allow_nan=False,
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+def _parse_csv(raw, transform=str):
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if not parts:
+        raise ValueError("empty comma-separated argument")
+    return tuple(transform(part) for part in parts)
+
+
+def _is_startup_invocation(argv):
+    """Detect --startup or any unambiguous --startup prefix (e.g. --start) before '--'."""
+    for token in argv:
+        if token == "--":
+            break
+        if token.startswith("--st") and "--startup".startswith(token):
+            return True
+    return False
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark mocked op call budgets and latency.")
+    startup_requested = _is_startup_invocation(sys.argv[1:])
+    if startup_requested:
+        parser = _SanitizedStartupParser(
+            description="Benchmark mocked op call budgets and latency.",
+            allow_abbrev=False,
+        )
+    else:
+        parser = argparse.ArgumentParser(description="Benchmark mocked op call budgets and latency.")
     parser.add_argument("--delay", type=float, default=3.0, help="Simulated op latency for copy test in seconds (default: 3.0)")
     parser.add_argument("--runs", type=int, default=3, help="Copy iterations per mode (default: 3)")
+    parser.add_argument(
+        "--startup",
+        action="store_true",
+        help="Run the opt-in 18-cell startup baseline benchmark (bridge index + first synthetic OTP readiness)",
+    )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="With --startup, default to 3 samples/cell and zero synthetic delays (smoke check, not a p95 baseline)",
+    )
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=None,
+        help="With --startup, samples per cell (default: 3 with --smoke, 20 otherwise)",
+    )
+    parser.add_argument("--identity-delay", type=float, default=0.0, help="With --startup, simulated identity CLI delay in seconds")
+    parser.add_argument("--vault-delay", type=float, default=0.0, help="With --startup, simulated vault list CLI delay in seconds")
+    parser.add_argument("--item-list-delay", type=float, default=0.0, help="With --startup, simulated item list CLI delay in seconds")
+    parser.add_argument("--otp-delay", type=float, default=0.0, help="With --startup, simulated otp-batch CLI delay in seconds")
+    parser.add_argument(
+        "--scenarios",
+        type=str,
+        default=None,
+        help="With --startup, optional comma-separated subset of scenarios",
+    )
+    parser.add_argument(
+        "--item-counts",
+        type=str,
+        default=None,
+        help="With --startup, optional comma-separated subset of synthetic item counts (default: 0,1000,10000)",
+    )
     args = parser.parse_args()
+
+    if args.startup:
+        try:
+            import bench_startup
+        except ImportError:
+            from tests import bench_startup
+
+        try:
+            samples = args.samples if args.samples is not None else (3 if args.smoke else 20)
+            scenarios = _parse_csv(args.scenarios) if args.scenarios is not None else bench_startup.SCENARIOS
+            item_counts = (
+                _parse_csv(args.item_counts, int)
+                if args.item_counts is not None
+                else bench_startup.DEFAULT_ITEM_COUNTS
+            )
+            delays = {
+                "identity": args.identity_delay,
+                "vault": args.vault_delay,
+                "itemList": args.item_list_delay,
+                "otp": args.otp_delay,
+            }
+            has_delays = any(v > 0.0 for v in delays.values())
+            if (
+                args.smoke
+                and samples == 3
+                and not has_delays
+                and scenarios == bench_startup.SCENARIOS
+                and item_counts == bench_startup.DEFAULT_ITEM_COUNTS
+            ):
+                profile = "smoke"
+            elif (
+                samples >= 20
+                and scenarios == bench_startup.SCENARIOS
+                and item_counts == bench_startup.DEFAULT_ITEM_COUNTS
+            ):
+                profile = "full"
+            else:
+                profile = "custom"
+            report = bench_startup.run_startup_benchmark(
+                samples=samples,
+                delays=delays,
+                scenarios=scenarios,
+                item_counts=item_counts,
+                profile=profile,
+            )
+        except bench_startup.StartupBenchError as exc:
+            err_payload = {"ok": False, "code": exc.code, "error": str(exc)}
+            if exc.context is not None:
+                err_payload["failure"] = exc.context
+            print(json.dumps(err_payload, allow_nan=False), file=sys.stderr)
+            sys.exit(1)
+        except ValueError:
+            print(
+                json.dumps(
+                    {"ok": False, "code": "invalid-args", "error": "invalid startup benchmark arguments"},
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        except Exception:
+            print(
+                json.dumps(
+                    {"ok": False, "code": "unexpected-error", "error": "unexpected startup benchmark failure"},
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return
+
     run_benchmark(args.delay, args.runs)
 
 
