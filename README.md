@@ -13,6 +13,7 @@ one-time code — without secrets ever entering the shell process.
 [Install](#install) · [Usage](#usage) · [Settings](#settings) ·
 [How secrets are handled](#how-secrets-are-handled) ·
 [External dependencies and state](#external-dependencies-and-state) ·
+[Releases](#releases) · [Dependency updates](#dependency-updates) ·
 [Uninstalling](#uninstalling) · [Troubleshooting](#troubleshooting) ·
 [Development](#development) · [Known limits](#known-limits)
 
@@ -186,6 +187,51 @@ State lives in `~/.local/state/omarchy-1passchy/` (`0700`):
 | `index.json` | Item titles, vaults, URLs — no secrets |
 | `probes.json` | Per-item field names and `hasOtp` flags — no secrets |
 | `sweep.lock` | Empty lockfile preventing concurrent sweeps |
+
+## Releases
+
+Release Please uses the release GitHub App to open a release PR after Conventional
+Commits land on `main`. Merging that PR publishes the GitHub release and a
+plain SemVer tag (for example `0.3.1`, without a `v` prefix).
+
+The simple release strategy updates `version.txt`, `manifest.json`'s top-level
+`version`, `.github/release-please-manifest.json`, and `CHANGELOG.md` together.
+The baseline is `0.3.0`; the first release scans commits after the original
+`247f756` import. Do not bump these files independently.
+The commit-lint workflow checks PR commits so release notes and
+version bumps can be derived consistently.
+
+Before enabling releases in a new repository:
+
+1. Install the existing release GitHub App with access to this repository.
+2. Grant it **Contents**, **Issues**, and **Pull requests** read/write access.
+3. Configure the repository Actions secrets `APP_ID` and `APP_PRIVATE_KEY`
+   for that App. Store the key in GitHub Secrets, never in the checkout.
+4. Merge the workflow into `main`. It runs on pushes to `main` and can also
+   be dispatched manually on `main`.
+
+The workflow requests a short-lived App token scoped to the current repository,
+so bot-authored release PRs can run normal validation. `GITHUB_TOKEN` remains
+read-only, and concurrent release runs are serialized. This automation publishes
+releases; it does not install or update a running Omarchy plugin.
+
+Validate version synchronization locally with:
+
+```bash
+python3 -B -m unittest discover -s .github/tests -v
+```
+
+## Dependency updates
+
+Dependabot checks GitHub Actions dependencies daily and opens update PRs.
+Its commit messages use `chore(deps): ...` so they pass commitlint and appear
+in the release changelog. Updates require review and merge; automatic merging
+is not enabled.
+
+There are no application dependency manifests in this repository. Runtime tools
+such as `op`, `wl-clipboard`, and `jq` are system packages managed by Omarchy/pacman,
+not Dependabot. Add the appropriate ecosystem to `.github/dependabot.yml` if
+package-managed dependencies are introduced later.
 
 ## Updating
 
