@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.1](https://github.com/hferreira23/1passchy/compare/1.0.0...1.0.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **panel:** improve secret list scrolling and hover selection ([#7](https://github.com/hferreira23/1passchy/issues/7)) ([d60f5e9](https://github.com/hferreira23/1passchy/commit/d60f5e9e8667cfaac3c41e13b6aafe4e121b4553))
+
+
+### Documentation
+
+* **roadmap:** plan incremental Python bridge migration ([#9](https://github.com/hferreira23/1passchy/issues/9)) ([3824551](https://github.com/hferreira23/1passchy/commit/3824551e11c66a8c4e63987deb6d65f4fd7942bf))
+* **roadmap:** plan performance and Python 3.14 improvements ([#6](https://github.com/hferreira23/1passchy/issues/6)) ([3597d4c](https://github.com/hferreira23/1passchy/commit/3597d4c2f31e5fadabd8c8492d65207949074f49))
+
 ## [1.0.0](https://github.com/hferreira23/1passchy/compare/0.3.1...1.0.0) (2026-12-01)
 
 
