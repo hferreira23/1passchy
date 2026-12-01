@@ -1,7 +1,7 @@
 .pragma library
 
 // Pure helpers for the 1Passchy panel. No state, no I/O, no secrets — every
-// function here works on the metadata index (titles, usernames, URLs) that
+// function here works on the metadata index (titles, usernames, hostnames) that
 // op-bridge produces. Keeping this side effect free is what makes the panel
 // testable with plain node.
 
@@ -26,17 +26,6 @@ function fold(value) {
   return out
 }
 
-// Hostname without scheme, port, path or a leading "www.", so a search for
-// "github" ranks github.com above an item that merely mentions it.
-function hostOf(url) {
-  var text = String(url || "").replace(/^[a-z]+:\/\//i, "")
-  var slash = text.indexOf("/")
-  if (slash >= 0) text = text.substring(0, slash)
-  var colon = text.indexOf(":")
-  if (colon >= 0) text = text.substring(0, colon)
-  return text.replace(/^www\./i, "")
-}
-
 // One searchable record per item. Built once per index load, not per
 // keystroke — 1000+ items means fold() would otherwise run on every frame.
 function prepare(items) {
@@ -45,14 +34,14 @@ function prepare(items) {
   for (var i = 0; i < list.length; i++) {
     var item = list[i]
     if (!item || !item.id) continue
-    var host = hostOf(item.url)
+    var host = String(item.host || "").replace(/^www\./i, "")
     out.push({
       id: item.id,
       title: String(item.title || ""),
       vault: String(item.vault || ""),
+      vaultId: String(item.vaultId || ""),
       sub: String(item.sub || ""),
       cat: String(item.cat || ""),
-      url: String(item.url || ""),
       host: host,
       _title: fold(item.title),
       _sub: fold(item.sub),
@@ -61,6 +50,13 @@ function prepare(items) {
     })
   }
   return out
+}
+
+// Stable vault+item identity across index, probe, OTP batch and filter updates.
+function itemKey(record) {
+  if (!record || !record.id) return ""
+  var vaultId = String(record.vaultId || "")
+  return vaultId !== "" ? (vaultId + ":" + String(record.id)) : String(record.id)
 }
 
 // Score one record against one already-folded token. 0 means "no match",
@@ -125,7 +121,7 @@ function filterOtp(records, probes) {
   var map = probes || {}
   var out = []
   for (var i = 0; i < list.length; i++) {
-    var probe = map[list[i].id]
+    var probe = map[itemKey(list[i])]
     if (probe && probe.hasOtp === true) out.push(list[i])
   }
   return out

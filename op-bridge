@@ -4,34 +4,26 @@
 #
 # Security contract, in order of importance:
 #
-#   1. A secret NEVER reaches the QML side. The shell process (omarchy-shell)
-#      is long-lived and unsandboxed; anything that lands in a QML property
-#      stays resident in its heap for the whole session. Every command here
-#      either returns metadata only, or pipes the secret straight into
-#      wl-copy inside this short-lived process.
-#   2. A secret NEVER appears in argv. /proc/<pid>/cmdline is world-readable
-#      for the same user, and argv is what `ps` prints. Item IDs and field
-#      names travel as arguments; values never do.
-#   3. Copies are marked --sensitive so Omarchy's own clipboard manager
-#      skips them (see shell/plugins/clipboard/capture.sh, which exits early
-#      on CLIPBOARD_STATE=sensitive). Without that flag your password would
-#      be written to the clipboard history file on disk.
-#   4. Authentication is never handled here. Unlocking is the 1Password
+#   1. Passwords and TOTP seeds never reach QML. Live TOTP codes are an explicit
+#      exception; QML drops references on close, lock detection, scope change
+#      and window roll.
+#   2. Secrets AND their digests never appear in argv. Copy operations execute
+#      `op` inside security.py, verify exit status, item/vault IDs and field
+#      semantics, then exec a clean clipboard-only helper receiving ONLY the
+#      selected bytes on stdin.
+#   3. Copies use --sensitive (a hint, not access control). The clipboard worker
+#      uses private RAM-backed staging and expires only its own source.
+#   4. Caches are versioned, lock-coordinated, generation-gated, and bound to
+#      the currently authorized CLI account, user and accessible vaults.
+#   5. Authentication is never handled here. Unlocking is the 1Password
 #      desktop app's job via CLI desktop integration; this script only calls
 #      `op` and reports whether it worked.
 #
-# Every command prints one JSON object on stdout. Errors are JSON too, so the
-# QML side never has to parse human text.
+# Commands print JSON, with sweep and otp-batch streaming JSON lines.
 
+set +x
 set -uo pipefail
-
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-1passchy"
-INDEX_FILE="$STATE_DIR/index.json"
-PROBE_FILE="$STATE_DIR/probes.json"
-
 umask 077
-mkdir -p "$STATE_DIR" 2>/dev/null
-chmod 700 "$STATE_DIR" 2>/dev/null
 
 json_str() { printf '%s' "${1-}" | jq -Rs .; }
 
@@ -45,319 +37,444 @@ require() {
 }
 
 require jq
+require python3
+PLUGIN_DIR=$(dirname "$(realpath "$0")")
+SECURITY_HELPER="$PLUGIN_DIR/security.py"
+STATE_DIR=$(python3 "$SECURITY_HELPER" runtime-dir) || fail "a private RAM-backed runtime directory is required" "runtime"
+# Bash here-strings and subprocess temporary files must also stay off disk.
+export TMPDIR="$STATE_DIR"
 
-# Strip the [ERROR] timestamp prefix `op` puts on stderr so the panel can show
-# something a human reads.
-clean_err() {
-  sed -E 's/^\[ERROR\] [0-9\/]+ [0-9:]+ //' <<<"${1-}" | head -n 2 | tr '\n' ' ' | sed 's/ *$//'
+BRIDGE_ACCOUNT=""
+BRIDGE_VAULT=""
+BRIDGE_SECTION=""
+BRIDGE_SECTION_SET=0
+BRIDGE_EXPECTED_SCOPE=""
+BRIDGE_PINNED_SESSION=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --account)
+    [[ $# -ge 2 ]] || fail "--account requires a value" "usage"
+    BRIDGE_ACCOUNT=$2
+    shift 2
+    ;;
+  --vault)
+    [[ $# -ge 2 ]] || fail "--vault requires a value" "usage"
+    BRIDGE_VAULT=$2
+    shift 2
+    ;;
+  --section)
+    [[ $# -ge 2 ]] || fail "--section requires a value" "usage"
+    BRIDGE_SECTION=$2
+    BRIDGE_SECTION_SET=1
+    shift 2
+    ;;
+  --expected-scope)
+    [[ $# -ge 2 ]] || fail "--expected-scope requires a value" "usage"
+    BRIDGE_EXPECTED_SCOPE=$2
+    shift 2
+    ;;
+  --pinned-session)
+    BRIDGE_PINNED_SESSION=1
+    shift
+    ;;
+  --)
+    shift
+    break
+    ;;
+  *)
+    break
+    ;;
+  esac
+done
+
+CONFIGURED_ACCOUNT=${BRIDGE_ACCOUNT:-${OP_ACCOUNT:-}}
+
+validate_item_id() {
+  local id=${1:-}
+  [[ -n "$id" && "$id" != -* ]] || fail "invalid item id" "usage"
 }
 
-# Atomic replace so a reader never sees a half-written cache. Both caches hold
-# metadata only, but both are 0600 anyway: which accounts you own is worth
-# protecting even when the passwords are not in the file.
-write_state() {
-  local target=$1 payload=$2 tmp
-  tmp=$(mktemp --tmpdir="$STATE_DIR" "$(basename "$target").XXXXXX") || return 1
-  printf '%s' "$payload" >"$tmp"
-  chmod 600 "$tmp"
-  mv -f "$tmp" "$target"
+invalidate_cache() {
+  python3 "$SECURITY_HELPER" cache-invalidate >/dev/null 2>&1 || true
 }
 
-read_probes() {
-  if [[ -s "$PROBE_FILE" ]] && jq -e . "$PROBE_FILE" >/dev/null 2>&1; then
-    cat "$PROBE_FILE"
-  else
-    printf '{}'
+invalidate_cache_if() {
+  python3 "$SECURITY_HELPER" cache-invalidate-if "$1" "$2" >/dev/null 2>&1 || true
+}
+
+clear_auth_ctx() {
+  python3 "$SECURITY_HELPER" cache-clear-auth >/dev/null 2>&1 || true
+}
+
+# Resolve live CLI-derived account, user and accessible vaults within ONE
+# bounded monotonic deadline.
+# Options:
+#   $1 = account selector
+#   $2 = mode flags (space-separated): no-invalidate, pinned-identity, reuse-recent
+resolve_scope() {
+  local selector=${1:-$CONFIGURED_ACCOUNT}
+  local mode=${2:-}
+  local args=("auth-scope")
+  if [[ -n "$selector" ]]; then
+    args+=("--account" "$selector")
+  fi
+  if [[ -n "${OP_AUTH_TIMEOUT:-}" ]]; then
+    args+=("--timeout" "$OP_AUTH_TIMEOUT")
+  fi
+  if [[ " $mode " == *" pinned-identity "* ]]; then
+    args+=("--pinned-identity" "1")
+  fi
+  if [[ " $mode " == *" reuse-recent "* && -n "$BRIDGE_EXPECTED_SCOPE" ]]; then
+    args+=("--reuse-seconds" "3" "--expected-scope" "$BRIDGE_EXPECTED_SCOPE")
+  fi
+
+  local out rc
+  out=$(python3 "$SECURITY_HELPER" "${args[@]}" 2>/dev/null)
+  rc=$?
+
+  if [[ $rc -ne 0 ]] || ! jq -e '.ok == true and (.scope | type == "string") and (.scope | length == 64)' >/dev/null 2>&1 <<<"$out"; then
+    [[ " $mode " == *" no-invalidate "* ]] || invalidate_cache
+    AUTH_SCOPE=""
+    AUTH_ACCOUNT_REF=""
+    AUTH_VAULT_IDS_JSON="[]"
+    AUTH_VAULTS_JSON="[]"
+    AUTH_ERR_CODE=$(jq -r '.code // "locked"' 2>/dev/null <<<"$out" || printf 'locked')
+    AUTH_ERR_MSG=$(jq -r '.error // "1Password is locked or unavailable"' 2>/dev/null <<<"$out" || printf '1Password is locked or unavailable')
+    [[ -n "$AUTH_ERR_CODE" ]] || AUTH_ERR_CODE="locked"
+    [[ -n "$AUTH_ERR_MSG" ]] || AUTH_ERR_MSG="1Password is locked or unavailable"
+    return 1
+  fi
+
+  AUTH_SCOPE=$(jq -r '.scope' <<<"$out")
+  AUTH_ACCOUNT_REF=$(jq -r '.accountRef // ""' <<<"$out")
+  AUTH_VAULT_IDS_JSON=$(jq -c '.vaultIds // []' <<<"$out")
+  AUTH_VAULTS_JSON=$(jq -c '.vaults // []' <<<"$out")
+  AUTH_ERR_CODE=""
+  AUTH_ERR_MSG=""
+  return 0
+}
+
+require_vault_allowed() {
+  local vault_id=$1 vault_ids_json=$2
+  jq -e --arg v "$vault_id" 'index($v) != null' >/dev/null 2>&1 <<<"$vault_ids_json"
+}
+
+# Re-verify generation + live scope after a potentially long CLI operation
+# using pinned identity (1 live `op vault list --cache=false` call),
+# invalidating ONLY if our (scope, generation) is still active.
+verify_scope_before_publish() {
+  local expected_scope=$1 expected_gen=$2 context_msg=$3
+  if ! python3 "$SECURITY_HELPER" cache-check-gen "$expected_scope" "$expected_gen" >/dev/null 2>&1; then
+    fail "cache was invalidated during $context_msg" "stale-scope"
+  fi
+  if ! resolve_scope "$CONFIGURED_ACCOUNT" "no-invalidate pinned-identity"; then
+    invalidate_cache_if "$expected_scope" "$expected_gen"
+    fail "$AUTH_ERR_MSG" "$AUTH_ERR_CODE"
+  fi
+  if [[ "$AUTH_SCOPE" != "$expected_scope" ]]; then
+    invalidate_cache_if "$expected_scope" "$expected_gen"
+    fail "authorization or scope changed during $context_msg" "stale-scope"
   fi
 }
 
 # --- status ------------------------------------------------------------------
-#
-# `op whoami` is NOT usable for this. With desktop-app integration it exits 1
-# with "account is not signed in" while real commands work fine, because the
-# session is minted per-command by the desktop app. So probe with the cheapest
-# command that actually requires auth.
 cmd_status() {
   if ! command -v op >/dev/null 2>&1; then
+    invalidate_cache
     printf '{"ok":true,"state":"missing-cli"}\n'
     return
   fi
 
-  local out err rc
-  err=$(mktemp) || fail "mktemp failed" "io"
-  out=$(timeout 60 op vault list --format=json 2>"$err")
-  rc=$?
-  local msg
-  msg=$(clean_err "$(cat "$err")")
-  rm -f "$err"
-
-  if [[ $rc -ne 0 ]]; then
-    printf '{"ok":true,"state":"locked","message":%s}\n' "$(json_str "$msg")"
+  local mode=""
+  [[ $BRIDGE_PINNED_SESSION -eq 1 ]] && mode="pinned-identity"
+  if ! resolve_scope "$CONFIGURED_ACCOUNT" "$mode"; then
+    local state="locked"
+    if [[ "$AUTH_ERR_CODE" == "missing-cli" ]]; then
+      state="missing-cli"
+    elif [[ "$AUTH_ERR_CODE" == "identity" || "$AUTH_ERR_CODE" == "usage" ]]; then
+      state="unverified"
+    fi
+    printf '{"ok":true,"state":%s,"message":%s}\n' "$(json_str "$state")" "$(json_str "$AUTH_ERR_MSG")"
     return
   fi
 
-  local vaults
-  vaults=$(jq -c '[.[] | {id, name, items}]' <<<"$out" 2>/dev/null) || vaults='[]'
-  printf '{"ok":true,"state":"unlocked","vaults":%s}\n' "$vaults"
+  python3 "$SECURITY_HELPER" cache-check-scope "$AUTH_SCOPE" >/dev/null 2>&1 || true
+
+  printf '{"ok":true,"state":"unlocked","scope":%s,"accountRef":%s,"vaults":%s}\n' \
+    "$(json_str "$AUTH_SCOPE")" "$(json_str "$AUTH_ACCOUNT_REF")" "$AUTH_VAULTS_JSON"
 }
 
 # --- index -------------------------------------------------------------------
-#
-# Titles, vaults and URLs only. No field values are requested, so no secret is
-# ever written to the cache file. Still 0600 in a 0700 dir: which accounts you
-# hold is itself worth protecting.
-index_is_fresh() {
-  local ttl=$1
-  [[ -s "$INDEX_FILE" ]] || return 1
-  [[ $ttl -gt 0 ]] || return 1
-  local age now mtime
-  now=$(date +%s)
-  mtime=$(stat -c %Y "$INDEX_FILE" 2>/dev/null) || return 1
-  age=$((now - mtime))
-  [[ $age -lt $ttl ]]
-}
-
 cmd_index() {
   local ttl=${1:-900} force=${2:-}
-  require op
+  [[ "$ttl" =~ ^[0-9]+$ && ${#ttl} -le 6 ]] || fail "invalid index ttl" "usage"
+  ttl=$((10#$ttl))
 
-  if [[ "$force" != "--refresh" ]] && index_is_fresh "$ttl"; then
-    printf '{"ok":true,"cached":true,"items":%s,"probes":%s}\n' "$(cat "$INDEX_FILE")" "$(read_probes)"
-    return
+  # Default account re-resolves identity on open/refresh; an explicitly pinned
+  # account selector can reuse immutable account+user from private auth.ctx and
+  # verify live unlock + vaults in 1 `op vault list --cache=false` call.
+  local idx_mode=""
+  if [[ -n "$CONFIGURED_ACCOUNT" && "$force" != "--refresh" ]]; then
+    idx_mode="pinned-identity"
   fi
+  resolve_scope "$CONFIGURED_ACCOUNT" "$idx_mode" || fail "$AUTH_ERR_MSG" "$AUTH_ERR_CODE"
+  local idx_scope=$AUTH_SCOPE
+  local idx_account_ref=$AUTH_ACCOUNT_REF
+  local idx_vault_ids_json=$AUTH_VAULT_IDS_JSON
 
-  # A forced refresh is the user saying "the vault changed", and an item can
-  # gain or lose a one-time password. Drop what we think we know about fields.
-  [[ "$force" == "--refresh" ]] && rm -f "$PROBE_FILE"
-
-  local out err rc
-  err=$(mktemp) || fail "mktemp failed" "io"
-  out=$(timeout 120 op item list --format=json 2>"$err")
-  rc=$?
-  local msg
-  msg=$(clean_err "$(cat "$err")")
-  rm -f "$err"
-
-  if [[ $rc -ne 0 ]]; then
-    # A stale index still beats an empty panel — hand it back and say so.
-    if [[ -s "$INDEX_FILE" ]]; then
-      printf '{"ok":true,"cached":true,"stale":true,"message":%s,"items":%s,"probes":%s}\n' \
-        "$(json_str "$msg")" "$(cat "$INDEX_FILE")" "$(read_probes)"
+  if [[ "$force" != "--refresh" ]]; then
+    local cached
+    cached=$(python3 "$SECURITY_HELPER" cache-read-index "$idx_scope" "$ttl" "$idx_vault_ids_json" 2>/dev/null || true)
+    if [[ -n "$cached" ]] && jq -e '.hit == true' >/dev/null 2>&1 <<<"$cached"; then
+      jq -c --arg scope "$idx_scope" --arg accountRef "$idx_account_ref" \
+        '{ok: true, cached: true, scope: $scope, accountRef: $accountRef, needsSweep: .data.needsSweep, items: .data.items, probes: .data.probes}' <<<"$cached"
       return
     fi
-    fail "${msg:-op item list failed}" "op-failed"
   fi
 
-  local items
-  items=$(jq -c '
-    [ .[] | {
-        id:    .id,
-        title: (.title // ""),
-        vault: (.vault.name // ""),
-        vaultId: (.vault.id // ""),
-        sub:   (.additional_information // ""),
-        cat:   (.category // ""),
-        up:    (.updated_at // ""),
-        url:   (((.urls // []) | map(select(.primary == true)) | first | .href) // ((.urls // []) | first | .href) // "")
-      } ]' <<<"$out" 2>/dev/null)
+  local begin_out expected_gen
+  if [[ "$force" == "--refresh" ]]; then
+    begin_out=$(python3 "$SECURITY_HELPER" cache-begin-index "$idx_scope" --refresh 2>/dev/null) || fail "could not prepare index cache" "io"
+  else
+    begin_out=$(python3 "$SECURITY_HELPER" cache-begin-index "$idx_scope" 2>/dev/null) || fail "could not prepare index cache" "io"
+  fi
+  expected_gen=$(jq -r '.generation // empty' <<<"$begin_out" 2>/dev/null)
+  [[ "$expected_gen" =~ ^[0-9]+$ ]] || fail "could not prepare index cache" "io"
 
-  [[ -n "$items" ]] || fail "could not parse op item list output" "parse"
+  local op_cmd=(timeout 120 op item list --format=json --cache=false)
+  [[ -n "$idx_account_ref" ]] && op_cmd+=("--account=$idx_account_ref")
 
-  write_state "$INDEX_FILE" "$items" || fail "could not write the index cache" "io"
+  local out rc
+  out=$("${op_cmd[@]}" 2>/dev/null)
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    invalidate_cache_if "$idx_scope" "$expected_gen"
+    fail "op item list failed" "op-failed"
+  fi
 
-  printf '{"ok":true,"cached":false,"items":%s,"probes":%s}\n' "$items" "$(read_probes)"
+  # Recheck live scope after potentially long item list fetch so revocation
+  # without a concurrent status poll cannot publish stale data.
+  verify_scope_before_publish "$idx_scope" "$expected_gen" "index refresh"
+
+  local published
+  published=$(printf '%s' "$out" | python3 "$SECURITY_HELPER" cache-publish-index "$idx_scope" "$expected_gen" "$idx_vault_ids_json" 2>/dev/null)
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    if [[ -n "$published" ]] && jq -e '.ok == false' >/dev/null 2>&1 <<<"$published"; then
+      printf '%s\n' "$published"
+      exit 1
+    fi
+    fail "could not publish index cache" "io"
+  fi
+
+  jq -c --arg scope "$idx_scope" --arg accountRef "$idx_account_ref" \
+    '{ok: true, cached: false, scope: $scope, accountRef: $accountRef, needsSweep: .needsSweep, items: .items, probes: .probes}' <<<"$published"
 }
 
 # --- probe -------------------------------------------------------------------
-#
-# Which actions does this item support? `op item list` carries no field
-# information and the bulk form aborts on the first item that lacks the field
-# ("unable to process element 1: item ... doesn't have any fields of the
-# following types"), so this is per-item and lazy.
-#
-# `op item get --format=json` does return field values. They are piped
-# straight into jq, which selects id/label/type/purpose and never .value, so
-# the values die with this pipeline and never cross back into QML.
 cmd_probe() {
   local id=${1:-} force=${2:-}
-  [[ -n "$id" ]] || fail "probe needs an item id" "usage"
+  validate_item_id "$id"
+  # Always require a live op authorization check before returning cached probe
+  # metadata (1 pinned `op vault list --cache=false` call when auth.ctx matches).
+  resolve_scope "$CONFIGURED_ACCOUNT" "pinned-identity" || fail "$AUTH_ERR_MSG" "$AUTH_ERR_CODE"
+  local probe_scope=$AUTH_SCOPE
+  local probe_account_ref=$AUTH_ACCOUNT_REF
+  local probe_vault_ids_json=$AUTH_VAULT_IDS_JSON
 
-  # Answered before, and the answer is metadata that only changes when the item
-  # is edited. Serving it from cache is what lets the TOTP zone appear on a row
-  # the moment the panel opens instead of ~3s after you land on it.
+  if [[ -n "$BRIDGE_VAULT" ]] && ! require_vault_allowed "$BRIDGE_VAULT" "$probe_vault_ids_json"; then
+    fail "item vault does not match authorized vaults" "wrong-vault"
+  fi
+
+  local refresh_flag="0"
+  [[ "$force" == "--refresh" ]] && refresh_flag="1"
+  local begin_out probe_gen hit hit_vault
+  begin_out=$(python3 "$SECURITY_HELPER" cache-begin-probe "$probe_scope" "$id" \
+    --vaults "$probe_vault_ids_json" --vault "$BRIDGE_VAULT" --refresh "$refresh_flag" 2>/dev/null) \
+    || fail "could not read probe cache" "io"
+  probe_gen=$(jq -r '.generation // empty' <<<"$begin_out" 2>/dev/null)
+  [[ "$probe_gen" =~ ^[0-9]+$ ]] || fail "could not read probe cache" "io"
+
   if [[ "$force" != "--refresh" ]]; then
-    local hit
-    hit=$(read_probes | jq -c --arg id "$id" '.[$id] // empty' 2>/dev/null)
+    hit=$(jq -c '.hit // empty' <<<"$begin_out" 2>/dev/null)
     if [[ -n "$hit" ]]; then
-      printf '%s\n' "$(jq -c '. + {ok: true, cached: true}' <<<"$hit")"
+      hit_vault=$(jq -r '.vaultId // ""' <<<"$begin_out" 2>/dev/null)
+      jq -c --arg scope "$probe_scope" --arg id "$id" --arg vaultId "$hit_vault" \
+        '{ok: true, cached: true, scope: $scope, id: $id, vaultId: $vaultId, at: .at, hasOtp: .hasOtp}' <<<"$hit"
       return
     fi
   fi
 
-  require op
+  local op_cmd=(timeout 60 op item get "$id" --format=json --cache=false)
+  [[ -n "$probe_account_ref" ]] && op_cmd+=("--account=$probe_account_ref")
+  [[ -n "$BRIDGE_VAULT" ]] && op_cmd+=("--vault=$BRIDGE_VAULT")
 
-  local out err rc
-  err=$(mktemp) || fail "mktemp failed" "io"
-  out=$(timeout 60 op item get "$id" --format=json 2>"$err")
+  local parsed rc
+  parsed=$("${op_cmd[@]}" 2>/dev/null \
+    | jq -c --arg now "$(date +%s)" '
+    {
+      id: (.id // ""),
+      vaultId: (.vault.id // ""),
+      at: ($now | tonumber),
+      hasOtp: (([.fields[]? | select(.type == "OTP")] | length) > 0)
+    }' 2>/dev/null)
   rc=$?
-  local msg
-  msg=$(clean_err "$(cat "$err")")
-  rm -f "$err"
 
-  [[ $rc -eq 0 ]] || fail "${msg:-op item get failed}" "op-failed"
+  [[ $rc -eq 0 && -n "$parsed" ]] || { clear_auth_ctx; fail "op item get failed" "op-failed"; }
 
-  local parsed
-  parsed=$(jq -c --arg now "$(date +%s)" '
-    [ .fields[]? | {id, label, type, purpose} ] as $f
-    | {
-        ok: true,
-        at: ($now | tonumber),
-        id: .id,
-        title: (.title // ""),
-        vault: (.vault.name // ""),
-        passwordRef: (
-          ($f | map(select(.purpose == "PASSWORD")) | first | .id)
-          // ($f | map(select(.type == "CONCEALED")) | first | .id)
-          // ""
-        ),
-        usernameRef: (
-          ($f | map(select(.purpose == "USERNAME")) | first | .id)
-          // ""
-        ),
-        hasOtp: (($f | map(select(.type == "OTP")) | length) > 0)
-      }' <<<"$out" 2>/dev/null)
+  local returned_id item_vault
+  returned_id=$(jq -r '.id // ""' <<<"$parsed" 2>/dev/null)
+  [[ "$returned_id" == "$id" ]] || fail "returned item does not match requested item" "wrong-item"
+  item_vault=$(jq -r '.vaultId // ""' <<<"$parsed" 2>/dev/null)
+  if [[ -z "$item_vault" ]] || ! require_vault_allowed "$item_vault" "$probe_vault_ids_json"; then
+    fail "item vault does not match authorized vaults" "wrong-vault"
+  fi
+  if [[ -n "$BRIDGE_VAULT" && "$item_vault" != "$BRIDGE_VAULT" ]]; then
+    fail "item does not belong to the expected vault" "wrong-vault"
+  fi
 
-  [[ -n "$parsed" ]] || fail "could not parse item fields" "parse"
+  verify_scope_before_publish "$probe_scope" "$probe_gen" "probe"
 
-  # Remember it. A write failure is not worth failing the probe over — the
-  # caller still gets its answer, it just costs another `op` call next time.
-  local merged
-  merged=$(read_probes | jq -c --arg id "$id" --argjson entry "$parsed" '.[$id] = $entry' 2>/dev/null)
-  [[ -n "$merged" ]] && write_state "$PROBE_FILE" "$merged"
+  local merge_rc=0
+  printf '%s\n' "$parsed" \
+    | python3 "$SECURITY_HELPER" cache-merge-probes "$probe_scope" "$probe_gen" "$probe_vault_ids_json" >/dev/null 2>&1 || merge_rc=$?
+  if [[ $merge_rc -eq 2 ]]; then
+    fail "cache was invalidated during probe" "stale-scope"
+  fi
 
-  printf '%s\n' "$parsed"
+  jq -c --arg scope "$probe_scope" \
+    '{ok: true, cached: false, scope: $scope, id: .id, vaultId: .vaultId, at: .at, hasOtp: .hasOtp}' <<<"$parsed"
 }
 
 # --- sweep -------------------------------------------------------------------
 #
-# Probe every indexed item whose fields we do not know yet (or whose item was
-# edited after we last looked), so the "only 2FA" filter can answer for the
-# whole vault instead of only the rows the user happened to land on.
-#
-# `op item get -` accepts a JSON array of {id} stubs on stdin and returns one
-# JSON object per item, so a chunk of 25 costs one `op` invocation instead of
-# 25 (measured: ~0.57s/item bulk vs ~3.6s/item individually, and 4 parallel
-# workers bring it to ~0.21s/item). Like cmd_probe, the output is piped
-# straight into jq which keeps id/label/type/purpose and drops every value —
-# passwords and TOTP seeds die inside this pipeline.
-#
-# Output is a stream, one JSON object per line, so the panel can fill rows in
-# live: {"probe":{...}} per item, {"progress":n,"total":m} per merged batch,
-# and a final {"ok":true,...}. probes.json is rewritten after every batch, so
-# an interrupted sweep resumes where it stopped.
+# Probe every indexed item whose 2FA status we do not know yet (or whose item
+# was edited after we last looked). Worker chunks buffer minimized results;
+# failed/partial chunks are discarded; probe lines are emitted to stdout ONLY
+# after live scope verification and generation-gated atomic merge succeed.
 SWEEP_CHUNK=25
 SWEEP_WORKERS=4
 
 cmd_sweep() {
-  require op
+  resolve_scope "$CONFIGURED_ACCOUNT" "pinned-identity reuse-recent" || fail "$AUTH_ERR_MSG" "$AUTH_ERR_CODE"
 
-  # One sweep at a time — a second bar instance (multi-monitor) asking again
-  # just gets told a sweep is already running.
+  local sweep_scope=$AUTH_SCOPE
+  local sweep_account_ref=$AUTH_ACCOUNT_REF
+  local sweep_vault_ids_json=$AUTH_VAULT_IDS_JSON
+
+  if [[ -n "$BRIDGE_EXPECTED_SCOPE" && "$BRIDGE_EXPECTED_SCOPE" != "$sweep_scope" ]]; then
+    fail "authorized scope changed before sweep" "stale-scope"
+  fi
+
   exec 9>"$STATE_DIR/sweep.lock"
   if ! flock -n 9; then
     printf '{"ok":true,"locked":true}\n'
     return
   fi
 
-  [[ -s "$INDEX_FILE" ]] || fail "no index yet" "usage"
+  local prep_out prep_rc sweep_gen todo_json total
+  prep_out=$(python3 "$SECURITY_HELPER" cache-prepare-sweep "$sweep_scope" "$sweep_vault_ids_json" 2>/dev/null)
+  prep_rc=$?
+  if [[ $prep_rc -ne 0 ]]; then
+    if [[ -n "$prep_out" ]] && jq -e '.ok == false' >/dev/null 2>&1 <<<"$prep_out"; then
+      printf '%s\n' "$prep_out"
+      exit 1
+    fi
+    fail "no index yet" "usage"
+  fi
 
-  # The probe map grows past 128KB on a big vault, which is over Linux's
-  # per-argument limit (MAX_ARG_STRLEN) — so it must NEVER travel through
-  # `jq --argjson`. The file itself is the accumulator, read via --slurpfile
-  # (a file descriptor, no argv involved) and rewritten atomically per batch.
-  local pruned todo total
-  pruned=$(read_probes | jq -c --slurpfile idx "$INDEX_FILE" '
-    ([$idx[0][].id]) as $live
-    | with_entries(select(.key as $k | $live | index($k)))' 2>/dev/null) || pruned='{}'
-  [[ -n "$pruned" ]] || pruned='{}'
-  write_state "$PROBE_FILE" "$pruned"
+  sweep_gen=$(jq -r '.generation // empty' <<<"$prep_out" 2>/dev/null)
+  [[ "$sweep_gen" =~ ^[0-9]+$ ]] || fail "could not prepare sweep" "io"
+  todo_json=$(jq -c '.todo[]?' <<<"$prep_out" 2>/dev/null)
+  total=$(grep -c . <<<"$todo_json" || true)
+  [[ -n "$todo_json" ]] || total=0
 
-  # What needs work: never probed, or edited (updated_at) after the probe.
-  todo=$(jq -r --slurpfile prf "$PROBE_FILE" '
-    $prf[0] as $pr
-    | .[] | select(
-        (($pr[.id] // null) == null)
-        or (($pr[.id].at // 0) < ((.up // "") | sub("\\.[0-9]+"; "") | (try fromdateiso8601 catch 0)))
-      ) | .id' "$INDEX_FILE" 2>/dev/null)
-  total=$(grep -c . <<<"$todo" || true)
-  [[ -n "$todo" ]] || total=0
-
-  # No probe map in the reply — the panel seeds probes from the index call,
-  # and the streamed {"probe":...} lines cover everything swept here.
   if [[ "$total" -eq 0 ]]; then
     printf '{"ok":true,"done":0,"failed":0}\n'
     return
   fi
 
-  # Announce the workload before the first (slow) batch lands, so the panel
-  # can show "Scanning 0/N" instead of sitting silent for half a minute.
   printf '{"progress":0,"total":%s}\n' "$total"
 
-  # A sweep killed mid-flight (shell restart, logout) never runs its EXIT
-  # trap, so orphaned work dirs from previous runs are swept up here — we
-  # hold the lock, so nothing live owns them.
   find "$STATE_DIR" -maxdepth 1 -type d -name 'sweep.??????' -exec rm -rf {} + 2>/dev/null
 
-  # Deliberately not `local`: the EXIT trap fires after this function has
-  # returned, when a local would already be out of scope (and `set -u` would
-  # turn that into an "unbound variable" abort).
   SWEEP_TMPDIR=$(mktemp -d --tmpdir="$STATE_DIR" sweep.XXXXXX) || fail "mktemp failed" "io"
   trap 'rm -rf "${SWEEP_TMPDIR:-}"' EXIT
   local tmpdir=$SWEEP_TMPDIR
 
-  # One worker: bulk-get one chunk, keep metadata only, emit each probe as a
-  # {"probe":...} line (streamed to the panel) and append the bare entry to a
-  # file the parent merges after the batch. `op item get -` only accepts "-"
-  # when stdin is a pipe, hence the cat.
+  # Worker chunk: request vault-scoped JSON stubs, filter outputs strictly to
+  # requested (vaultId, id) pairs, buffer to $out.part, and discard on error.
   sweep_chunk() {
-    local file=$1 out=$2
-    jq -R -n '[inputs | select(length > 0) | {id: .}]' <"$file" \
-      | timeout 300 op item get - --format=json 2>/dev/null \
-      | jq -c --arg now "$(date +%s)" '
-          [ .fields[]? | {id, label, type, purpose} ] as $f
-          | { ok: true,
+    local req_file=$1 out=$2
+    local op_cmd=(timeout 300 op item get - --format=json --cache=false)
+    [[ -n "$sweep_account_ref" ]] && op_cmd+=("--account=$sweep_account_ref")
+
+    local stubs expected_keys op_rc jq_rc
+    stubs=$(jq -s -c '[.[] | {id: .id, vault: {id: .vaultId}}]' "$req_file" 2>/dev/null) || return 1
+    expected_keys=$(jq -s -c '[.[] | (.vaultId + ":" + .id)]' "$req_file" 2>/dev/null) || return 1
+
+    printf '%s' "$stubs" \
+      | "${op_cmd[@]}" 2>/dev/null \
+      | jq -c --arg now "$(date +%s)" --argjson vaults "$sweep_vault_ids_json" --argjson expected "$expected_keys" '
+          ((.vault.id // "") as $v
+          | (.id // "") as $id
+          | select(($vaults | index($v) != null) and ($expected | index($v + ":" + $id) != null))
+          | {
+              id: $id,
+              vaultId: $v,
               at: ($now | tonumber),
-              id: .id,
-              title: (.title // ""),
-              vault: (.vault.name // ""),
-              passwordRef: (
-                ($f | map(select(.purpose == "PASSWORD")) | first | .id)
-                // ($f | map(select(.type == "CONCEALED")) | first | .id)
-                // ""
-              ),
-              usernameRef: (($f | map(select(.purpose == "USERNAME")) | first | .id) // ""),
-              hasOtp: (($f | map(select(.type == "OTP")) | length) > 0) }' \
-      | tee -a "$out" \
-      | sed -u 's/^/{"probe":/;s/$/}/'
+              hasOtp: (([.fields[]? | select(.type == "OTP")] | length) > 0)
+            })' >"$out.part" 2>/dev/null
+    local ps=("${PIPESTATUS[@]}")
+    op_rc=${ps[1]:-1}
+    jq_rc=${ps[2]:-1}
+
+    if [[ $op_rc -eq 0 && $jq_rc -eq 0 ]]; then
+      mv -f "$out.part" "$out"
+    else
+      rm -f "$out.part" "$out"
+    fi
   }
 
-  local processed=0 chunkNo=0 batchFiles=() batchCount=0
+  local processed=0 okCount=0 chunkNo=0 batchFiles=() batchCount=0
   flush_batch() {
     [[ ${#batchFiles[@]} -gt 0 ]] || return 0
     wait
-    local merged
-    merged=$(cat "${batchFiles[@]}" 2>/dev/null | jq -c -s --slurpfile prf "$PROBE_FILE" '
-      reduce .[] as $e ($prf[0]; .[$e.id] = $e)' 2>/dev/null)
-    [[ -n "$merged" ]] && write_state "$PROBE_FILE" "$merged"
+
+    verify_scope_before_publish "$sweep_scope" "$sweep_gen" "sweep"
+
+    local completed=() f
+    for f in "${batchFiles[@]}"; do
+      [[ -f "$f" ]] && completed+=("$f")
+    done
+
+    local merged="" merge_rc=0 accepted_count=0
+    if [[ ${#completed[@]} -gt 0 ]]; then
+      merged=$(cat "${completed[@]}" 2>/dev/null \
+        | python3 "$SECURITY_HELPER" cache-merge-probes "$sweep_scope" "$sweep_gen" "$sweep_vault_ids_json" --require-index 2>/dev/null) || merge_rc=$?
+      if [[ $merge_rc -ne 0 ]]; then
+        fail "cache was invalidated during sweep" "stale-scope"
+      fi
+      # Emit probe lines ONLY after live scope verification and merge succeeded.
+      jq -c '.accepted[] | {probe: {id: .id, vaultId: .vaultId, at: .at, hasOtp: .hasOtp}}' <<<"$merged"
+      accepted_count=$(jq -r '.accepted | length' <<<"$merged" 2>/dev/null || printf '0')
+      okCount=$((okCount + accepted_count))
+    fi
+
     processed=$((processed + batchCount))
     printf '{"progress":%s,"total":%s}\n' "$processed" "$total"
     batchFiles=()
     batchCount=0
   }
 
-  local chunkFile="" chunkLines=0 id
+  local chunkFile="" chunkLines=0 entry
   start_chunk() {
     [[ -n "$chunkFile" && $chunkLines -gt 0 ]] || return 0
+    if ! python3 "$SECURITY_HELPER" cache-check-gen "$sweep_scope" "$sweep_gen" >/dev/null 2>&1; then
+      wait
+      fail "cache was invalidated during sweep" "stale-scope"
+    fi
     sweep_chunk "$chunkFile" "$tmpdir/out.$chunkNo" &
     batchFiles+=("$tmpdir/out.$chunkNo")
     batchCount=$((batchCount + chunkLines))
@@ -368,76 +485,69 @@ cmd_sweep() {
     return 0
   }
 
-  while IFS= read -r id; do
-    [[ -n "$id" ]] || continue
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
     [[ -n "$chunkFile" ]] || chunkFile="$tmpdir/chunk.$chunkNo"
-    printf '%s\n' "$id" >>"$chunkFile"
+    printf '%s\n' "$entry" >>"$chunkFile"
     chunkLines=$((chunkLines + 1))
     [[ $chunkLines -ge $SWEEP_CHUNK ]] && start_chunk
-  done <<<"$todo"
+  done <<<"$todo_json"
   start_chunk
   flush_batch
 
-  # The panel already merged every probe from the streamed lines; repeating
-  # the whole (potentially 250KB+) map here would only bloat the pipe.
-  local okCount
-  okCount=$(cat "$tmpdir"/out.* 2>/dev/null | grep -c . || true)
   printf '{"ok":true,"done":%s,"failed":%s}\n' \
-    "${okCount:-0}" "$((total - ${okCount:-0}))"
+    "$okCount" "$((total - okCount))"
 }
 
 # --- otp-batch ---------------------------------------------------------------
 #
-# Current codes for a list of items, in ONE bulk `op` call. The OTP field in
-# `op item get --format=json` carries the current code as `.totp` next to the
-# item id, so the id→code mapping is exact (bulk `--otp` output has no usable
-# order: op dedupes stdin). jq picks `.totp` and never `.value` — the value IS
-# the TOTP seed, and it dies inside this pipeline like every other secret.
-#
-# The codes themselves cross stdout to the panel. Same exception as cmd_otp,
-# multiplied: a code is worthless within 30 seconds, a seed is forever, so
-# codes may travel and seeds may not. Output is streamed one JSON object per
-# line so codes appear as op produces them.
+# Current codes for a list of authorized vault-scoped items (`vaultId:itemId`
+# or `--vault <vaultId> itemId...`) in ONE bulk `op` call. Picks `.totp` only
+# and verifies outputs match requested authorized (vaultId, id) pairs.
 cmd_otp_batch() {
-  require op
   [[ $# -gt 0 ]] || fail "otp-batch needs at least one item id" "usage"
+  resolve_scope "$CONFIGURED_ACCOUNT" "pinned-identity reuse-recent" || fail "$AUTH_ERR_MSG" "$AUTH_ERR_CODE"
 
-  local stdinJson
-  stdinJson=$(printf '%s\n' "$@" | jq -R -n '[inputs | select(length > 0) | {id: .}]')
+  if [[ -n "$BRIDGE_EXPECTED_SCOPE" && "$BRIDGE_EXPECTED_SCOPE" != "$AUTH_SCOPE" ]]; then
+    fail "authorized scope changed before otp-batch" "stale-scope"
+  fi
 
-  printf '%s' "$stdinJson" \
-    | timeout 120 op item get - --format=json 2>/dev/null \
-    | jq -c --unbuffered '
-        { id: .id,
-          code: (([.fields[]? | select(.type == "OTP") | .totp] | map(select(. != null)) | first) // "") }
-        | select(.code != "")'
+  local args=("otp-batch" "--vaults" "$AUTH_VAULT_IDS_JSON")
+  [[ -n "$AUTH_ACCOUNT_REF" ]] && args+=("--account" "$AUTH_ACCOUNT_REF")
+  [[ -n "$BRIDGE_VAULT" ]] && args+=("--vault" "$BRIDGE_VAULT")
+  args+=("--" "$@")
 
+  local out rc
+  out=$(python3 "$SECURITY_HELPER" "${args[@]}" 2>/dev/null)
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    clear_auth_ctx
+    if [[ -n "$out" ]] && jq -e '.ok == false' >/dev/null 2>&1 <<<"$out"; then
+      printf '%s\n' "$out"
+      exit 1
+    fi
+    fail "could not generate one-time codes" "op-failed"
+  fi
+
+  [[ -n "$out" ]] && printf '%s\n' "$out"
   printf '{"ok":true,"count":%s}\n' "$#"
 }
 
-# --- otp ----------------------------------------------------------------------
-#
-# The ONE command here that hands a live secret back to the caller. It exists
-# so the panel can render the code next to its countdown; everything else in
-# this script is built to avoid exactly this. Consequences, stated plainly:
-# the code lands in a QML string inside the long-lived shell process, and the
-# panel is responsible for dropping it when the row or the panel changes.
-#
-# It is never written to any cache file, and a one-time code is worthless
-# within 30 seconds, which is why this is the only value granted an exception.
+# --- otp ---------------------------------------------------------------------
 cmd_otp() {
   local id=${1:-}
-  [[ -n "$id" ]] || fail "otp needs an item id" "usage"
+  validate_item_id "$id"
   require op
 
-  local out err rc msg
-  err=$(mktemp) || fail "mktemp failed" "io"
-  out=$(timeout 60 op item get "$id" --otp 2>"$err")
-  rc=$?
-  msg=$(clean_err "$(cat "$err")")
-  rm -f "$err"
+  local op_cmd=(timeout 60 op item get "$id" --otp --cache=false)
+  [[ -n "$CONFIGURED_ACCOUNT" ]] && op_cmd+=("--account=$CONFIGURED_ACCOUNT")
+  [[ -n "$BRIDGE_VAULT" ]] && op_cmd+=("--vault=$BRIDGE_VAULT")
 
-  [[ $rc -eq 0 ]] || fail "${msg:-could not generate a code}" "op-failed"
+  local out rc
+  out=$("${op_cmd[@]}" 2>/dev/null)
+  rc=$?
+
+  [[ $rc -eq 0 ]] || fail "could not generate a code" "op-failed"
 
   out=${out//[$'\r\n\t ']/}
   [[ -n "$out" ]] || fail "no one-time password on that item" "empty"
@@ -445,152 +555,96 @@ cmd_otp() {
   printf '{"ok":true,"id":%s,"code":%s}\n' "$(json_str "$id")" "$(json_str "$out")"
 }
 
-# --- update-check ------------------------------------------------------------
-#
-# Is there a newer version of this plugin upstream? Works only when the
-# plugin directory is a git clone with an origin (which is what
-# `omarchy plugin add` produces); a hand-copied install reports not-git and
-# the panel simply never shows the indicator.
-#
-# The fetch result is cached so opening the panel does not hit the network
-# every time; the default TTL asks upstream a few times a day at most.
-UPDATE_FILE="$STATE_DIR/update.json"
-PLUGIN_DIR=$(dirname "$(realpath "$0")")
+# --- url ---------------------------------------------------------------------
+cmd_url() {
+  local id=${1:-}
+  validate_item_id "$id"
+  resolve_scope "$CONFIGURED_ACCOUNT" "pinned-identity reuse-recent" || fail "$AUTH_ERR_MSG" "$AUTH_ERR_CODE"
+  local url_scope=$AUTH_SCOPE
+  local url_account_ref=$AUTH_ACCOUNT_REF
+  local url_vault_ids_json=$AUTH_VAULT_IDS_JSON
 
-cmd_update_check() {
-  local ttl=${1:-21600} force=${2:-}
-
-  if ! git -C "$PLUGIN_DIR" rev-parse --git-dir >/dev/null 2>&1 \
-    || ! git -C "$PLUGIN_DIR" remote get-url origin >/dev/null 2>&1; then
-    printf '{"ok":true,"update":false,"reason":"not-git"}\n'
-    return
+  if [[ -n "$BRIDGE_VAULT" ]] && ! require_vault_allowed "$BRIDGE_VAULT" "$url_vault_ids_json"; then
+    fail "item vault does not match authorized vaults" "wrong-vault"
   fi
 
-  if [[ "$force" != "--refresh" && -s "$UPDATE_FILE" ]]; then
-    local age now checked
-    now=$(date +%s)
-    checked=$(jq -r '.checkedAt // 0' "$UPDATE_FILE" 2>/dev/null) || checked=0
-    age=$((now - checked))
-    if [[ $age -lt $ttl ]] && jq -e . "$UPDATE_FILE" >/dev/null 2>&1; then
-      cat "$UPDATE_FILE"
-      return
-    fi
+  local op_cmd=(timeout 60 op item get "$id" --format=json --cache=false)
+  [[ -n "$url_account_ref" ]] && op_cmd+=("--account=$url_account_ref")
+  [[ -n "$BRIDGE_VAULT" ]] && op_cmd+=("--vault=$BRIDGE_VAULT")
+
+  local item_meta rc
+  item_meta=$("${op_cmd[@]}" 2>/dev/null \
+    | jq -c '{
+        id: (.id // ""),
+        vaultId: (.vault.id // ""),
+        href: ((((.urls // []) | map(select(.primary == true)) | first | .href)
+          // ((.urls // []) | first | .href) // ""))
+      }' 2>/dev/null)
+  rc=$?
+
+  [[ $rc -eq 0 && -n "$item_meta" ]] || { clear_auth_ctx; fail "no safe HTTP(S) URL on this item" "url"; }
+
+  local returned_id item_vault
+  returned_id=$(jq -r '.id // ""' <<<"$item_meta" 2>/dev/null)
+  [[ "$returned_id" == "$id" ]] || fail "returned item does not match requested item" "wrong-item"
+  item_vault=$(jq -r '.vaultId // ""' <<<"$item_meta" 2>/dev/null)
+  if [[ -z "$item_vault" ]] || ! require_vault_allowed "$item_vault" "$url_vault_ids_json"; then
+    fail "item vault does not match authorized vaults" "wrong-vault"
+  fi
+  if [[ -n "$BRIDGE_VAULT" && "$item_vault" != "$BRIDGE_VAULT" ]]; then
+    fail "item does not belong to the expected vault" "wrong-vault"
   fi
 
-  export GIT_TERMINAL_PROMPT=0
-  if ! timeout 30 git -C "$PLUGIN_DIR" fetch --quiet origin HEAD 2>/dev/null; then
-    # Offline is not an error worth surfacing; just report no update and let
-    # the TTL retry later.
-    printf '{"ok":true,"update":false,"reason":"fetch-failed"}\n'
-    return
-  fi
-
-  local head remote result
-  head=$(git -C "$PLUGIN_DIR" rev-parse HEAD)
-  remote=$(git -C "$PLUGIN_DIR" rev-parse FETCH_HEAD)
-
-  if [[ "$head" == "$remote" ]]; then
-    result=$(printf '{"ok":true,"update":false,"checkedAt":%s}' "$(date +%s)")
-  else
-    local count summary
-    count=$(git -C "$PLUGIN_DIR" rev-list --count "HEAD..FETCH_HEAD" 2>/dev/null) || count=0
-    if [[ "$count" -eq 0 ]]; then
-      # Diverged or local-only commits; nothing sane to fast-forward to.
-      result=$(printf '{"ok":true,"update":false,"checkedAt":%s}' "$(date +%s)")
-    else
-      summary=$(git -C "$PLUGIN_DIR" log --no-decorate --pretty='format:%s' "HEAD..FETCH_HEAD" | head -5 | jq -Rs .)
-      result=$(printf '{"ok":true,"update":true,"commits":%s,"summary":%s,"checkedAt":%s}' \
-        "$count" "$summary" "$(date +%s)")
-    fi
-  fi
-
-  write_state "$UPDATE_FILE" "$result"
-  printf '%s\n' "$result"
-}
-
-# --- update-apply ------------------------------------------------------------
-#
-# Apply the pending update via the official updater, which validates the
-# result and rolls back on failure. Detached (setsid) on purpose: merging new
-# files makes the shell reload this plugin, which destroys the panel — and
-# with it any child process it owned. A detached updater survives that.
-#
-# `--yes` skips the CLI's diff review; the consent here is the user clicking
-# the indicator they were shown. The CLI flow with the full diff remains
-# available as `omarchy plugin update <id>`.
-cmd_update_apply() {
-  local id
-  id=$(basename "$PLUGIN_DIR")
-
-  if ! command -v omarchy-plugin-update >/dev/null 2>&1; then
-    fail "omarchy-plugin-update not found" "missing-dep"
-  fi
-
-  rm -f "$UPDATE_FILE"
-  setsid --fork bash -c 'omarchy-plugin-update "$1" --yes' _ "$id" >/dev/null 2>&1
-  printf '{"ok":true,"started":true}\n'
+  local result
+  result=$(jq -c '.href' <<<"$item_meta" | python3 "$SECURITY_HELPER" web-url) \
+    || fail "no safe HTTP(S) URL on this item" "url"
+  jq -c --arg scope "$url_scope" '. + {scope: $scope}' <<<"$result"
 }
 
 # --- copy --------------------------------------------------------------------
-#
-# The secret exists only as a shell variable in this process and as bytes on
-# the pipe to wl-copy. It is never an argument, never logged, never returned.
-# The wipe timer compares a SHA-256 of what we copied against what is on the
-# clipboard later, so copying something else in the meantime cancels the wipe.
 cmd_copy() {
   local id=${1:-} kind=${2:-} field=${3:-} wipe=${4:-0}
   [[ -n "$id" && -n "$kind" ]] || fail "copy needs an item id and a kind" "usage"
+  validate_item_id "$id"
   require op
   require wl-copy
+  [[ "$wipe" =~ ^[0-9]+$ && ${#wipe} -le 3 ]] || fail "invalid clipboard timeout" "usage"
+  wipe=$((10#$wipe))
+  [[ $wipe -le 600 ]] || fail "clipboard timeout exceeds 600 seconds" "usage"
 
-  local secret rc err msg
-  err=$(mktemp) || fail "mktemp failed" "io"
+  local args=("copy-op" "--id" "$id" "--kind" "$kind" "--wipe" "$wipe")
+  [[ -n "$field" ]] && args+=("--field" "$field")
+  [[ $BRIDGE_SECTION_SET -eq 1 ]] && args+=("--section" "$BRIDGE_SECTION")
+  [[ -n "$CONFIGURED_ACCOUNT" ]] && args+=("--account" "$CONFIGURED_ACCOUNT")
+  [[ -n "$BRIDGE_VAULT" ]] && args+=("--vault" "$BRIDGE_VAULT")
 
-  case "$kind" in
-  otp)
-    secret=$(timeout 60 op item get "$id" --otp 2>"$err")
-    rc=$?
-    ;;
-  password | username)
-    [[ -n "$field" ]] || field="$kind"
-    secret=$(timeout 60 op item get "$id" --fields "label=$field" --reveal 2>"$err")
-    rc=$?
-    ;;
-  *)
-    rm -f "$err"
-    fail "unknown kind: $kind" "usage"
-    ;;
-  esac
-
-  msg=$(clean_err "$(cat "$err")")
-  rm -f "$err"
-
-  if [[ $rc -ne 0 ]]; then
-    unset secret
-    fail "${msg:-op could not read that field}" "op-failed"
-  fi
-  if [[ -z "$secret" ]]; then
-    fail "that field is empty" "empty"
-  fi
-
-  printf '%s' "$secret" | wl-copy --sensitive --trim-newline
+  local out rc
+  out=$(python3 "$SECURITY_HELPER" "${args[@]}" 2>/dev/null)
   rc=$?
-
-  local hash
-  hash=$(printf '%s' "$secret" | sha256sum | cut -d' ' -f1)
-  unset secret
-
-  [[ $rc -eq 0 ]] || fail "wl-copy failed" "clipboard"
-
-  if [[ "$wipe" =~ ^[0-9]+$ ]] && [[ $wipe -gt 0 ]]; then
-    setsid --fork bash -c '
-      sleep "$2"
-      current=$(wl-paste --no-newline 2>/dev/null | sha256sum | cut -d" " -f1)
-      [ "$current" = "$1" ] && wl-copy --clear
-    ' _ "$hash" "$wipe" >/dev/null 2>&1
+  if [[ $rc -ne 0 ]]; then
+    if [[ -n "$out" ]] && jq -e '.ok == false' >/dev/null 2>&1 <<<"$out"; then
+      if jq -e '.code == "op-failed"' >/dev/null 2>&1 <<<"$out"; then
+        clear_auth_ctx
+      fi
+      printf '%s\n' "$out"
+      exit 1
+    fi
+    clear_auth_ctx
+    fail "copy failed" "error"
   fi
+  printf '%s\n' "$out"
+}
 
-  printf '{"ok":true,"kind":%s,"wipe":%s}\n' "$(json_str "$kind")" "${wipe:-0}"
+# Fast path for copying an already-displayed current-window TOTP code. Accepts
+# bounded JSON `{code, expiresAtMs}` on stdin only (never argv/env) and reuses
+# the standard expiring clipboard worker with no `op` invocation.
+cmd_copy_otp_stdin() {
+  local wipe=${1:-0}
+  require wl-copy
+  [[ "$wipe" =~ ^[0-9]+$ && ${#wipe} -le 3 ]] || fail "invalid clipboard timeout" "usage"
+  wipe=$((10#$wipe))
+  [[ $wipe -le 600 ]] || fail "clipboard timeout exceeds 600 seconds" "usage"
+  exec python3 "$SECURITY_HELPER" copy-otp-stdin "$wipe"
 }
 
 case "${1:-}" in
@@ -598,29 +652,29 @@ status) cmd_status ;;
 index) cmd_index "${2:-900}" "${3:-}" ;;
 probe) cmd_probe "${2:-}" "${3:-}" ;;
 sweep) cmd_sweep ;;
-update-check) cmd_update_check "${2:-21600}" "${3:-}" ;;
-update-apply) cmd_update_apply ;;
+url) cmd_url "${2:-}" ;;
 otp) cmd_otp "${2:-}" ;;
 otp-batch)
   shift
   cmd_otp_batch "$@"
   ;;
 copy) cmd_copy "${2:-}" "${3:-}" "${4:-}" "${5:-0}" ;;
+copy-otp-stdin) cmd_copy_otp_stdin "${2:-0}" ;;
 *)
   cat >&2 <<'USAGE'
-usage: op-bridge <command>
+usage: op-bridge [--account <selector>] [--vault <vaultId>] [--section <sectionId>] [--expected-scope <scope>] [--pinned-session] <command>
 
-  status                                    is `op` present and unlocked
-  index [ttlSeconds] [--refresh]            item titles/urls (no secrets)
-  probe <itemId> [--refresh]                which fields the item exposes
+  status                                    is `op` present, unlocked, and scope-verified
+  index [ttlSeconds] [--refresh]            authenticated, scope-bound titles/hostnames
+  probe <itemId> [--refresh]                whether the item carries a one-time password
   sweep                                     probe every unprobed/stale item (streams progress)
-  update-check [ttlSeconds] [--refresh]     is a newer plugin version upstream (cached)
-  update-apply                              apply the pending update via omarchy-plugin-update
+  url <itemId>                              validated HTTP(S) destination
   otp <itemId>                              the current code (a live secret)
-  otp-batch <itemId...>                     current codes for many items (streams, live secrets)
-  copy <itemId> <password|username|otp> [field] [wipeSeconds]
+  otp-batch <vaultId:itemId|itemId...>      current codes for many items (streams, live secrets)
+  copy <itemId> <password|username|otp> [fieldId] [wipeSeconds]
+  copy-otp-stdin [wipeSeconds]              copy validated displayed TOTP from stdin (no op call)
 
-status/index/probe/otp/copy print a single JSON object; sweep and otp-batch
+status/index/probe/url/otp/copy print a single JSON object; sweep and otp-batch
 stream one JSON object per line.
 USAGE
   exit 2

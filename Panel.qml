@@ -3,6 +3,7 @@ import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -16,12 +17,14 @@ import "Model.js" as Model
 // {"ok":true}.
 //
 // The one exception is the current one-time codes rendered on the visible
-// rows (`codes`): worthless within 30 seconds, dropped on window roll and
+// rows (`codes`): short-lived, dropped on window roll, lock detection and
 // panel close, never cached. Passwords and TOTP seeds never get this.
 //
-// What this file otherwise holds: item titles, usernames and URLs (the
-// index), and per-item field availability (the probes). Metadata, not
-// secrets.
+// The index holds sensitive metadata, including usernames and hostnames, bound
+// to the verified CLI account, user and accessible vaults. Full URLs are
+// fetched only on demand and held briefly for explicit two-press confirmation
+// (note: confirmed URLs travel in xdg-open argv and browser redirects are not
+// controlled by this plugin).
 //
 // Visually this follows the first-party panels (network, tailscale, power):
 // PanelHero on top, PanelSeparator + PanelSectionHeader between blocks, and
@@ -31,8 +34,8 @@ import "Model.js" as Model
 Panel {
   id: root
 
-  moduleName: "io.github.rafaelsantana6.1passchy"
-  ipcTarget: "io.github.rafaelsantana6.1passchy"
+  moduleName: "io.github.hferreira23.1passchy"
+  ipcTarget: "io.github.hferreira23.1passchy"
 
   readonly property string bridgePath: Qt.resolvedUrl("op-bridge").toString().replace(/^file:\/\//, "")
 
@@ -42,6 +45,7 @@ Panel {
   readonly property int indexTtl: Math.max(60, Number(root.setting("indexTtlMinutes", 15)) * 60)
   readonly property bool showVault: root.setting("showVault", false) === true
   readonly property int maxResults: Math.max(20, Number(root.setting("maxResults", 200)))
+  readonly property string configuredAccount: String(root.setting("account", "") || "").trim()
 
   // Show only logins that carry a one-time code. Getting a 2FA code is what
   // this panel is opened for most, so it defaults on. The Setup value is the
@@ -58,18 +62,24 @@ Panel {
   property bool busy: false          // a copy is in flight
   property string statusMessage: ""
   property bool statusIsError: false
-  property var probes: ({})          // itemId -> field availability
+  property var probes: ({})          // itemId -> { at, hasOtp }
   property var pendingProbes: []     // sweep results waiting for a batched merge
   property int sweepDone: -1         // -1 = no sweep running
   property int sweepTotal: 0
-  property var updateInfo: null      // pending plugin update, when one exists
-  property bool updating: false
+  property int vaultGeneration: 0    // discard replies from before close/lock/scope change
+  property string vaultScope: ""     // verified CLI account+user+vaults fingerprint
+  property string accountRef: ""     // validated account/user selector pinned per session
+  property string indexedConfiguredAccount: "" // configuredAccount that produced vaultScope
+  property var pendingUrl: null      // on-demand URL + explicit deadline, never cached
+  property int urlRequestId: 0       // invalidates stale async URL replies
+  readonly property int urlConfirmMs: 4000
 
   readonly property var results: Model.search(
     root.onlyOtp ? Model.filterOtp(root.records, root.probes) : root.records,
     root.query, root.maxResults)
   readonly property var current: (root.selectedIndex >= 0 && root.selectedIndex < root.results.length)
     ? root.results[root.selectedIndex] : null
+  readonly property string currentItemKey: Model.itemKey(root.current)
 
   // --- theme ---------------------------------------------------------------
   //
@@ -77,11 +87,11 @@ Panel {
   // Color.popups.text. On a theme like InkyPinky those differ by a lot
   // (#FAFAFA vs #D18BA2) and only the first one is meant for body text.
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar && bar.foreground !== undefined ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar && bar.urgent !== undefined ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Color.accent) : "transparent"
+  readonly property color selectedFill: Style.selectedFillFor(root.foreground, Commons.Color.accent)
 
   // --- TOTP clock ----------------------------------------------------------
   //
@@ -91,6 +101,7 @@ Panel {
   // place the real period is recorded is inside the otpauth URI — which lives
   // in the field value we deliberately never read. So: 30, documented.
   readonly property int otpPeriod: 30
+  readonly property int otpFastCopyMarginMs: 2000
   property real otpRemaining: 30
   property int otpWindow: 0
 
@@ -98,24 +109,25 @@ Panel {
   // holds. Every visible 2FA row renders its code, refreshed once per 30s
   // window in ONE bulk `op` call, dropped when the window rolls and when the
   // panel closes, and never written to any cache.
-  property var codes: ({})        // itemId -> current code
-  property var codesAsked: ({})   // itemId -> window it was requested in
+  property var codes: ({})        // vaultId:itemId -> current code
+  property var codeWindows: ({})  // vaultId:itemId -> verified otpWindow for that code
+  property var codesAsked: ({})   // vaultId:itemId -> window it was requested in
   property bool codesDirty: false // results changed while a batch was running
 
   // Codes are fetched for the first N results, which covers the screen and
   // then some. Rows past that show the ring without a code until the list is
-  // narrowed; clicking them still copies (the copy path never needs the
-  // rendered code).
+  // narrowed; clicking them still copies via fresh `op` fallback.
   readonly property int codeFetchLimit: 24
 
   function tickOtp() {
-    var now = new Date().getTime() / 1000
+    var now = root.nowMs() / 1000
     root.otpRemaining = root.otpPeriod - (now % root.otpPeriod)
 
     var window = Math.floor(now / root.otpPeriod)
     if (window !== root.otpWindow) {
       root.otpWindow = window
       root.codes = ({})        // everything on screen just expired
+      root.codeWindows = ({})
       root.codesAsked = ({})
     }
     root.syncCodes()
@@ -123,6 +135,7 @@ Panel {
 
   function dropCodes() {
     root.codes = ({})
+    root.codeWindows = ({})
     root.codesAsked = ({})
     root.codesDirty = false
   }
@@ -132,36 +145,66 @@ Panel {
   // item from turning the tick into a retry storm against `op`.
   function syncCodes() {
     if (!root.opened) return
+    if (root.vaultScope === "" || root.indexedConfiguredAccount !== root.configuredAccount) return
     if (batchProc.running) { root.codesDirty = true; return }
 
     var wanted = []
     for (var i = 0; i < root.results.length && wanted.length < root.codeFetchLimit; i++) {
       var item = root.results[i]
-      var probe = root.probes[item.id]
+      var key = Model.itemKey(item)
+      var probe = root.probes[key]
       if (!probe || probe.hasOtp !== true) continue
-      if (root.codes[item.id] !== undefined) continue
-      if (root.codesAsked[item.id] === root.otpWindow) continue
-      wanted.push(item.id)
+      if (root.codes[key] !== undefined) continue
+      if (root.codesAsked[key] === root.otpWindow) continue
+      wanted.push(key)
     }
     if (wanted.length === 0) return
 
     var asked = {}
-    for (var key in root.codesAsked) asked[key] = root.codesAsked[key]
+    for (var askedKey in root.codesAsked) asked[askedKey] = root.codesAsked[askedKey]
     for (var w = 0; w < wanted.length; w++) asked[wanted[w]] = root.otpWindow
     root.codesAsked = asked
 
     batchProc.windowAtStart = root.otpWindow
-    batchProc.command = [root.bridgePath, "otp-batch"].concat(wanted)
+    batchProc.generation = root.vaultGeneration
+    batchProc.scope = root.vaultScope
+    batchProc.command = root.bridgeArgs(["otp-batch"].concat(wanted), {
+      pinnedAccount: root.accountRef,
+      expectedScope: root.vaultScope
+    })
     batchProc.running = true
+  }
+
+  function applyBatchLine(line) {
+    if (!root.isCurrentReply(batchProc) || batchProc.scope !== root.vaultScope) return
+    var payload = Model.parseJson(line, null)
+    if (!payload) return
+    if (payload.ok === false) {
+      if (root.isAuthFailureCode(payload.code)) {
+        root.forgetVault()
+        root.setStatus(payload.error || "1Password session changed — Ctrl+R to reload", true)
+      }
+      return
+    }
+    if (payload.id !== undefined && payload.code !== undefined)
+      root.applyCode(payload)
   }
 
   function applyCode(payload) {
     // A batch started before a window roll may deliver codes computed for the
     // old window; those are dropped and re-requested rather than shown stale.
-    if (batchProc.windowAtStart !== root.otpWindow || !root.opened) return
+    if (batchProc.windowAtStart !== root.otpWindow || !root.opened
+        || batchProc.generation !== root.vaultGeneration
+        || batchProc.scope !== root.vaultScope) return
+    var key = Model.itemKey(payload)
+    if (key === "") return
     var next = {}
-    for (var key in root.codes) next[key] = root.codes[key]
-    next[payload.id] = String(payload.code)
+    for (var existing in root.codes) next[existing] = root.codes[existing]
+    next[key] = String(payload.code)
+    var nextWin = {}
+    for (var winKey in root.codeWindows) nextWin[winKey] = root.codeWindows[winKey]
+    nextWin[key] = batchProc.windowAtStart
+    root.codeWindows = nextWin
     root.codes = next
   }
 
@@ -183,7 +226,7 @@ Panel {
   onOpenedChanged: {
     if (!opened) {
       probeTimer.stop()
-      root.dropCodes()
+      root.forgetVault()
       return
     }
     root.query = ""
@@ -200,123 +243,226 @@ Panel {
     probeTimer.restart()
   }
 
-  onSelectedIndexChanged: probeTimer.restart()
+  onSelectedIndexChanged: {
+    probeTimer.restart()
+  }
+
+  onCurrentItemKeyChanged: {
+    root.clearPendingUrl()
+    probeTimer.restart()
+  }
+
+  onConfiguredAccountChanged: {
+    root.handleConfiguredAccountChanged()
+  }
+
+  function handleConfiguredAccountChanged() {
+    if (!root.opened) {
+      root.vaultScope = ""
+      root.accountRef = ""
+      root.indexedConfiguredAccount = ""
+      root.clearPendingUrl()
+      return
+    }
+    root.forgetVault()
+    root.setStatus("1Password account setting changed — reloading", false)
+    root.loadIndex(false)
+  }
+
+  function nowMs() {
+    return Date.now()
+  }
+
+  function bridgeArgs(args, options) {
+    var out = [root.bridgePath]
+    var opts = options || {}
+    var account = (opts.pinnedAccount !== undefined && opts.pinnedAccount !== "")
+      ? String(opts.pinnedAccount)
+      : (opts.useConfiguredAccount === false ? "" : String(root.configuredAccount || ""))
+    if (account !== "") out.push("--account", account)
+    if (opts.vaultId) out.push("--vault", String(opts.vaultId))
+    if (opts.expectedScope) out.push("--expected-scope", String(opts.expectedScope))
+    if (opts.pinnedSession === true) out.push("--pinned-session")
+    for (var i = 0; i < args.length; i++) out.push(args[i])
+    return out
+  }
+
+  function clearPendingUrl() {
+    root.urlRequestId++
+    root.pendingUrl = null
+    urlConfirmTimer.stop()
+  }
+
+  function forgetVault() {
+    root.vaultGeneration++
+    root.vaultScope = ""
+    root.accountRef = ""
+    root.indexedConfiguredAccount = ""
+    root.records = []
+    root.probes = ({})
+    root.pendingProbes = []
+    root.clearPendingUrl()
+    root.query = ""
+    if (searchField) searchField.text = ""
+    root.indexing = false
+    root.sweepDone = -1
+    root.sweepTotal = 0
+    root.dropCodes()
+  }
+
+  function isCurrentReply(process) {
+    return root.opened && process.generation === root.vaultGeneration
+  }
+
+  function isAuthFailureCode(code) {
+    return code === "locked" || code === "identity" || code === "stale-scope"
+  }
 
   // --- index ---------------------------------------------------------------
 
   function loadIndex(force) {
-    if (indexProc.running) return
+    if (!root.opened || indexProc.running) return
+    if (force) root.clearPendingUrl()
     root.indexing = true
-    indexProc.command = force
-      ? [root.bridgePath, "index", String(root.indexTtl), "--refresh"]
-      : [root.bridgePath, "index", String(root.indexTtl)]
+    indexProc.generation = root.vaultGeneration
+    indexProc.configuredAccount = root.configuredAccount
+    indexProc.command = root.bridgeArgs(
+      force ? ["index", String(root.indexTtl), "--refresh"]
+            : ["index", String(root.indexTtl)]
+    )
     indexProc.running = true
   }
 
   function applyIndex(text) {
+    if (!root.isCurrentReply(indexProc)) return
+    if (indexProc.configuredAccount !== root.configuredAccount) return
     var payload = Model.parseJson(text, null)
     root.indexing = false
 
-    if (!payload || payload.ok !== true) {
+    if (!payload || payload.ok !== true
+        || typeof payload.scope !== "string" || payload.scope === "") {
       var reason = payload && payload.error ? payload.error : "could not reach 1Password"
+      root.forgetVault()
       root.setStatus(reason, true)
       return
     }
 
+    if (root.statusIsError) {
+      root.statusMessage = ""
+      root.statusIsError = false
+    }
+    root.vaultScope = payload.scope
+    root.accountRef = typeof payload.accountRef === "string" ? payload.accountRef : ""
+    root.indexedConfiguredAccount = indexProc.configuredAccount
     root.records = Model.prepare(payload.items)
     root.selectedIndex = 0
+    root.clearPendingUrl()
 
-    // Field availability the helper already knows about, so rows probed in an
-    // earlier session show their TOTP zone the moment the panel opens.
+    // Field availability the helper already knows about for this verified
+    // scope, keyed by vaultId:itemId and never merged from an earlier scope.
+    var seeded = {}
     if (payload.probes && typeof payload.probes === "object") {
-      var seeded = {}
-      for (var id in payload.probes) seeded[id] = payload.probes[id]
-      for (var known in root.probes) if (seeded[known] === undefined) seeded[known] = root.probes[known]
-      root.probes = seeded
+      for (var key in payload.probes) seeded[key] = payload.probes[key]
     }
-    if (payload.stale === true) root.setStatus("Stale index — " + (payload.message || "op failed"), true)
+    root.probes = seeded
 
-    // Fill in whatever the probe cache does not cover yet. The bridge computes
-    // the actual to-do list (never probed, or edited since) and exits straight
-    // away when there is nothing to do, so starting it on every index load is
-    // cheap. This is what lets the "only 2FA" filter answer for all 1000+
-    // items instead of only the rows the user has visited.
-    if (!sweepProc.running) {
-      sweepProc.command = [root.bridgePath, "sweep"]
+    // Fill in whatever the probe cache does not cover yet. Skip spawning sweep
+    // altogether when the index reports every item already has a fresh probe.
+    if (payload.needsSweep !== false && !sweepProc.running) {
+      sweepProc.generation = root.vaultGeneration
+      sweepProc.scope = root.vaultScope
+      sweepProc.command = root.bridgeArgs(["sweep"], {
+        pinnedAccount: root.accountRef,
+        expectedScope: root.vaultScope
+      })
       sweepProc.running = true
     }
-    root.checkUpdate(false)
-  }
-
-  // --- plugin update ---------------------------------------------------------
-  //
-  // The bridge compares the installed clone against its git origin (cached,
-  // a few checks a day at most). When something is pending, the bar icon
-  // grows a dot and the panel footer offers Ctrl+Shift+U. Applying delegates
-  // to `omarchy plugin update --yes`, which validates the result and rolls
-  // back on failure; it runs detached because the file changes it makes cause
-  // the shell to reload this very plugin.
-
-  function checkUpdate(force) {
-    if (updateProc.running) return
-    updateProc.command = force
-      ? [root.bridgePath, "update-check", "21600", "--refresh"]
-      : [root.bridgePath, "update-check", "21600"]
-    updateProc.running = true
-  }
-
-  function applyUpdateCheck(text) {
-    var payload = Model.parseJson(text, null)
-    root.updateInfo = (payload && payload.ok === true && payload.update === true) ? payload : null
-  }
-
-  function applyUpdate() {
-    if (!root.updateInfo || root.updating) return
-    root.updating = true
-    root.setStatus("Updating…", false)
-    applyProc.command = [root.bridgePath, "update-apply"]
-    applyProc.running = true
   }
 
   // --- probe ---------------------------------------------------------------
   //
-  // `op item list` says nothing about which fields an item has, and asking in
-  // bulk aborts on the first item without the field. So it is one lazy call
-  // per selected row, debounced so arrowing through the list does not queue a
-  // process per keystroke, and cached for the session.
+  // `op item list` says nothing about whether an item carries a one-time code.
+  // Lazy per-row probes only track { at, hasOtp } keyed by vaultId:itemId;
+  // copy selects fields fresh from structured op JSON on every action.
 
   function probeCurrent() {
     var item = root.current
-    if (!item || probeProc.running) return
-    if (root.probes[item.id] !== undefined) return
+    if (!root.opened || !item || probeProc.running || sweepProc.running) return
+    if (root.vaultScope === "" || root.indexedConfiguredAccount !== root.configuredAccount) return
+    var key = Model.itemKey(item)
+    if (root.probes[key] !== undefined) return
     probeProc.itemId = item.id
-    probeProc.command = [root.bridgePath, "probe", item.id]
+    probeProc.itemKey = key
+    probeProc.generation = root.vaultGeneration
+    probeProc.scope = root.vaultScope
+    probeProc.command = root.bridgeArgs(["probe", item.id], {
+      pinnedAccount: root.accountRef,
+      vaultId: item.vaultId,
+      expectedScope: root.vaultScope
+    })
     probeProc.running = true
   }
 
-  function applyProbe(itemId, text) {
+  function applyProbe(itemKey, text) {
+    if (!root.isCurrentReply(probeProc)) return
+    if (probeProc.scope !== root.vaultScope) return
     var payload = Model.parseJson(text, null)
-    root.mergeProbe(itemId, (payload && payload.ok === true) ? payload : { ok: false })
+    if (payload && root.isAuthFailureCode(payload.code)) {
+      root.forgetVault()
+      root.setStatus(payload.error || "1Password is locked or unavailable", true)
+      return
+    }
+    if (payload && payload.scope && root.vaultScope !== "" && payload.scope !== root.vaultScope) {
+      root.forgetVault()
+      root.setStatus("1Password account or vaults changed — Ctrl+R to reload", true)
+      return
+    }
+    if (payload && payload.ok === true) {
+      if (payload.vaultId && Model.itemKey(payload) !== itemKey) return
+      root.mergeProbe(itemKey, { at: Number(payload.at) || 0, hasOtp: payload.hasOtp === true })
+    } else {
+      root.mergeProbe(itemKey, { ok: false })
+    }
   }
 
-  function mergeProbe(itemId, entry) {
+  function mergeProbe(itemKey, entry) {
     var next = {}
     for (var key in root.probes) next[key] = root.probes[key]
-    next[itemId] = entry
+    next[itemKey] = entry
     root.probes = next
   }
 
-  // Sweep results arrive as a stream — up to ~100 lines in a burst when a
-  // batch of chunks lands. Merging per line would rebuild the probe map (and
-  // recompute the filtered list) a thousand times over a full sweep, so lines
-  // pile into pendingProbes and a timer folds them in a few times a second.
+  function applySweepLine(line) {
+    if (!root.isCurrentReply(sweepProc) || sweepProc.scope !== root.vaultScope) return
+    var payload = Model.parseJson(line, null)
+    if (!payload) return
+    if (payload.ok === false) {
+      if (root.isAuthFailureCode(payload.code)) {
+        root.forgetVault()
+        root.setStatus(payload.error || "1Password session changed — Ctrl+R to reload", true)
+      }
+      return
+    }
+    if (payload.probe && payload.probe.id) {
+      root.pendingProbes.push(payload.probe)
+    } else if (payload.progress !== undefined) {
+      root.sweepDone = Number(payload.progress) || 0
+      root.sweepTotal = Number(payload.total) || 0
+    }
+  }
+
+  // Sweep results arrive as verified batches. Fold queued entries into the
+  // probe map keyed by vaultId:itemId so cross-vault collisions cannot happen.
   function flushProbes() {
     if (root.pendingProbes.length === 0) return
     var next = {}
     for (var key in root.probes) next[key] = root.probes[key]
     for (var i = 0; i < root.pendingProbes.length; i++) {
       var entry = root.pendingProbes[i]
-      if (entry && entry.id) next[entry.id] = entry
+      var probeKey = Model.itemKey(entry)
+      if (probeKey !== "") {
+        next[probeKey] = { at: Number(entry.at) || 0, hasOtp: entry.hasOtp === true }
+      }
     }
     root.pendingProbes = []
     root.probes = next
@@ -324,44 +470,265 @@ Panel {
 
   // --- copy ----------------------------------------------------------------
 
-  function copyField(kind) {
-    var item = root.current
-    if (!item) return
-    if (copyProc.running) return
+  // Eligible fast-copy candidate: a live TOTP already displayed in this open
+  // panel for the current verified window with at least otpFastCopyMarginMs
+  // remaining. Reuses the open panel's existing authorization lifetime (no new
+  // `op` call); falls back to fresh `op` when missing, expired, or near-roll.
+  function fastOtpCandidate(item) {
+    if (!root.opened || !item) return null
+    if (root.vaultScope === "" || root.indexedConfiguredAccount !== root.configuredAccount) return null
+    var key = Model.itemKey(item)
+    if (key === "") return null
+    var now = root.nowMs()
+    var periodMs = root.otpPeriod * 1000
+    var currentWindow = Math.floor(now / periodMs)
+    if (currentWindow !== root.otpWindow) return null
+    if (root.codeWindows[key] !== currentWindow) return null
+    var code = root.codes[key]
+    if (typeof code !== "string" || !/^[A-Za-z0-9]{4,16}$/.test(code)) return null
+    var expiresAtMs = (currentWindow + 1) * periodMs
+    if (expiresAtMs - now < root.otpFastCopyMarginMs) return null
+    return {
+      itemKey: key,
+      window: currentWindow,
+      expiresAtMs: expiresAtMs
+    }
+  }
 
-    var probe = root.probes[item.id]
-    var field = ""
-    if (kind === "password") field = (probe && probe.passwordRef) ? probe.passwordRef : "password"
-    else if (kind === "username") field = (probe && probe.usernameRef) ? probe.usernameRef : "username"
-
+  function startFreshCopy(item, kind) {
     root.busy = true
     root.setStatus("", false)
+    copyProc.fastOtp = false
+    copyProc.abortedReason = ""
     copyProc.kind = kind
-    copyProc.command = [root.bridgePath, "copy", item.id, kind, field, String(root.wipeSeconds)]
+    copyProc.generation = root.vaultGeneration
+    copyProc.scope = root.vaultScope
+    copyProc.configuredAccount = root.configuredAccount
+    copyProc.itemId = item.id
+    copyProc.vaultId = item.vaultId || ""
+    copyProc.itemKey = Model.itemKey(item)
+    copyProc.otpWindow = -1
+    copyProc.expiresAtMs = 0
+    copyProc.stdinEnabled = false
+    // Always select fields fresh from structured op JSON on each action;
+    // never reuse cached field IDs or pass IDs as labels.
+    copyProc.command = root.bridgeArgs(
+      ["copy", item.id, kind, "", String(root.wipeSeconds)],
+      { pinnedAccount: root.accountRef, vaultId: item.vaultId }
+    )
     copyProc.running = true
   }
 
-  function applyCopy(kind, text) {
-    var payload = Model.parseJson(text, null)
-    root.busy = false
-    if (payload && payload.ok === true) root.setStatus(Model.copyMessage(kind, root.wipeSeconds), false)
-    else root.setStatus(payload && payload.error ? payload.error : "copy failed", true)
+  function copyField(kind) {
+    var item = root.current
+    if (!root.opened || !item) return
+    if (root.vaultScope === "" || root.indexedConfiguredAccount !== root.configuredAccount) return
+    if (copyProc.running) return
+
+    if (kind === "otp") {
+      var fast = root.fastOtpCandidate(item)
+      if (fast !== null) {
+        root.busy = true
+        root.setStatus("", false)
+        copyProc.fastOtp = true
+        copyProc.abortedReason = ""
+        copyProc.kind = "otp"
+        copyProc.generation = root.vaultGeneration
+        copyProc.scope = root.vaultScope
+        copyProc.configuredAccount = root.configuredAccount
+        copyProc.itemId = item.id
+        copyProc.vaultId = item.vaultId || ""
+        copyProc.itemKey = fast.itemKey
+        copyProc.otpWindow = fast.window
+        copyProc.expiresAtMs = fast.expiresAtMs
+        copyProc.command = [root.bridgePath, "copy-otp-stdin", String(root.wipeSeconds)]
+        copyProc.stdinEnabled = true
+        copyProc.running = true
+        return
+      }
+    }
+
+    root.startFreshCopy(item, kind)
   }
 
-  function openUrl() {
-    var item = root.current
-    if (!item || !item.url) {
-      root.setStatus("No URL on this item", true)
+  // Re-validate panel state, selection, account/scope, and current window right
+  // before writing the displayed code to stdin. Closing stdin without writing
+  // aborts cleanly with no clipboard mutation.
+  function writeCopyStdin() {
+    if (!copyProc.fastOtp) return
+    var stillSameContext = root.opened
+      && copyProc.generation === root.vaultGeneration
+      && copyProc.scope === root.vaultScope
+      && root.vaultScope !== ""
+      && copyProc.configuredAccount === root.configuredAccount
+      && root.indexedConfiguredAccount === root.configuredAccount
+      && root.current !== null
+      && Model.itemKey(root.current) === copyProc.itemKey
+
+    if (!stillSameContext) {
+      copyProc.abortedReason = "stale"
+      copyProc.stdinEnabled = false
       return
     }
-    Quickshell.execDetached(["xdg-open", item.url])
-    root.close()
+
+    var now = root.nowMs()
+    var currentWindow = Math.floor(now / (root.otpPeriod * 1000))
+    var liveCode = root.codes[copyProc.itemKey]
+    var stillFresh = currentWindow === copyProc.otpWindow
+      && currentWindow === root.otpWindow
+      && root.codeWindows[copyProc.itemKey] === copyProc.otpWindow
+      && typeof liveCode === "string"
+      && /^[A-Za-z0-9]{4,16}$/.test(liveCode)
+      && (copyProc.expiresAtMs - now) >= root.otpFastCopyMarginMs
+
+    if (!stillFresh) {
+      copyProc.abortedReason = "expired"
+      copyProc.stdinEnabled = false
+      return
+    }
+
+    copyProc.write(JSON.stringify({
+      code: liveCode,
+      expiresAtMs: Math.floor(copyProc.expiresAtMs)
+    }) + "\n")
+    copyProc.stdinEnabled = false
+  }
+
+  function applyCopy(kind, text) {
+    var wasFast = copyProc.fastOtp
+    var aborted = copyProc.abortedReason
+    var itemId = copyProc.itemId
+    var vaultId = copyProc.vaultId
+    var itemKey = copyProc.itemKey
+    var procScope = copyProc.scope
+    var procAccount = copyProc.configuredAccount
+
+    copyProc.fastOtp = false
+    copyProc.abortedReason = ""
+    copyProc.stdinEnabled = false
+    root.busy = false
+
+    if (!root.isCurrentReply(copyProc)) return
+    if (aborted === "stale") return
+
+    var payload = Model.parseJson(text, null)
+    if (wasFast && (aborted === "expired" || (payload && payload.code === "expired"))) {
+      if (root.opened && procScope === root.vaultScope
+          && procAccount === root.configuredAccount
+          && root.indexedConfiguredAccount === root.configuredAccount
+          && root.current && Model.itemKey(root.current) === itemKey) {
+        root.startFreshCopy({ id: itemId, vaultId: vaultId }, "otp")
+      }
+      return
+    }
+
+    if (payload && payload.ok === true) {
+      root.setStatus(Model.copyMessage(kind, root.wipeSeconds), false)
+      return
+    }
+    if (payload && root.isAuthFailureCode(payload.code)) {
+      root.forgetVault()
+    }
+    root.setStatus(payload && payload.error ? payload.error : "copy failed", true)
+  }
+
+  function openUrl(isAutoRepeat) {
+    if (isAutoRepeat === true) return
+    if (!root.opened) return
+    if (root.vaultScope === "" || root.indexedConfiguredAccount !== root.configuredAccount) {
+      root.clearPendingUrl()
+      return
+    }
+    var item = root.current
+    if (!item) return
+    var key = Model.itemKey(item)
+    if (root.pendingUrl) {
+      var pending = root.pendingUrl
+      if (pending.itemKey === key && root.nowMs() <= pending.expiresAt) {
+        var targetUrl = pending.url
+        root.clearPendingUrl()
+        Quickshell.execDetached(["xdg-open", targetUrl])
+        root.close()
+        return
+      }
+      root.clearPendingUrl()
+    }
+    if (urlProc.running) return
+    root.clearPendingUrl()
+    urlProc.itemId = item.id
+    urlProc.itemKey = key
+    urlProc.requestId = root.urlRequestId
+    urlProc.generation = root.vaultGeneration
+    urlProc.scope = root.vaultScope
+    urlProc.command = root.bridgeArgs(["url", item.id], {
+      pinnedAccount: root.accountRef,
+      vaultId: item.vaultId,
+      expectedScope: root.vaultScope
+    })
+    urlProc.running = true
+  }
+
+  function applyUrl(text) {
+    if (!root.isCurrentReply(urlProc)) return
+    if (urlProc.requestId !== root.urlRequestId) return
+    if (urlProc.scope !== root.vaultScope) return
+    if (!root.current || Model.itemKey(root.current) !== urlProc.itemKey) return
+    var payload = Model.parseJson(text, null)
+    if (!payload || payload.ok !== true) {
+      if (payload && root.isAuthFailureCode(payload.code)) {
+        root.forgetVault()
+        root.setStatus(payload.error || "1Password is locked or unavailable", true)
+        return
+      }
+      if (payload && (payload.code === "wrong-vault" || payload.code === "wrong-item")) {
+        root.setStatus(payload.error || "Item no longer matches current selection", true)
+        return
+      }
+      root.setStatus("No safe HTTP(S) URL on this item", true)
+      return
+    }
+    if (payload.scope && root.vaultScope !== "" && payload.scope !== root.vaultScope) {
+      root.forgetVault()
+      root.setStatus("1Password account or vaults changed — Ctrl+R to reload", true)
+      return
+    }
+    if (typeof payload.url !== "string" || payload.url === ""
+        || typeof payload.host !== "string" || payload.host === "") {
+      root.setStatus("No safe HTTP(S) URL on this item", true)
+      return
+    }
+    root.pendingUrl = {
+      id: urlProc.itemId,
+      itemKey: urlProc.itemKey,
+      url: payload.url,
+      expiresAt: root.nowMs() + root.urlConfirmMs
+    }
+    urlConfirmTimer.restart()
+    root.setStatus("Open " + payload.host + "? Ctrl+O again confirms (4s)", false)
+  }
+
+  function applyAuth(text) {
+    if (!root.isCurrentReply(authProc)) return
+    if (authProc.configuredAccount !== root.configuredAccount) return
+    var payload = Model.parseJson(text, null)
+    if (!payload || payload.state !== "unlocked"
+        || typeof payload.scope !== "string" || payload.scope === "") {
+      root.forgetVault()
+      var reason = (payload && payload.message) ? payload.message : "1Password is locked or unavailable"
+      root.setStatus(reason, true)
+      return
+    }
+    if (root.vaultScope !== "" && payload.scope !== root.vaultScope) {
+      root.forgetVault()
+      root.setStatus("1Password account or vaults changed — Ctrl+R to reload", true)
+    }
   }
 
   // --- helpers -------------------------------------------------------------
 
   function setStatus(message, isError) {
-    root.statusMessage = String(message || "")
+    // PanelHero is owned by the host shell; do not pass it markup from errors.
+    root.statusMessage = String(message || "").replace(/[<>]/g, "")
     root.statusIsError = isError === true
     if (root.statusMessage !== "" && !isError) statusTimer.restart()
   }
@@ -390,7 +757,32 @@ Panel {
   Timer {
     id: statusTimer
     interval: 4000
-    onTriggered: if (!root.statusIsError) root.statusMessage = ""
+    onTriggered: {
+      if (!root.statusIsError) root.statusMessage = ""
+    }
+  }
+
+  // Independent confirmation deadline for Ctrl+O; unrelated status updates
+  // cannot extend the window.
+  Timer {
+    id: urlConfirmTimer
+    interval: root.urlConfirmMs
+    onTriggered: root.clearPendingUrl()
+  }
+
+  Timer {
+    interval: 5000
+    repeat: true
+    running: root.opened
+    onTriggered: {
+      if (authProc.running) return
+      authProc.generation = root.vaultGeneration
+      authProc.configuredAccount = root.configuredAccount
+      authProc.command = root.bridgeArgs(["status"], {
+        pinnedSession: root.vaultScope !== ""
+      })
+      authProc.running = true
+    }
   }
 
   Timer {
@@ -403,38 +795,45 @@ Panel {
 
   Process {
     id: indexProc
+    property int generation: -1
+    property string configuredAccount: ""
     running: false
     command: []
     stdout: StdioCollector { id: indexOut; waitForEnd: true }
-    onExited: root.applyIndex(indexOut.text)
+    onExited: {
+      root.applyIndex(indexOut.text)
+      if (root.opened && indexProc.generation !== root.vaultGeneration
+          && root.records.length === 0 && !root.statusIsError)
+        Qt.callLater(function () { root.loadIndex(false) })
+    }
   }
 
   Process {
     id: probeProc
+    property int generation: -1
+    property string scope: ""
     property string itemId: ""
+    property string itemKey: ""
     running: false
     command: []
     stdout: StdioCollector { id: probeOut; waitForEnd: true }
     onExited: {
-      root.applyProbe(probeProc.itemId, probeOut.text)
+      root.applyProbe(probeProc.itemKey, probeOut.text)
       // Selection may have moved while the process was in flight.
       Qt.callLater(root.probeCurrent)
     }
   }
 
-  // Codes stream in one JSON line per item as `op` produces them, so the
-  // first codes hit the screen before the batch finishes.
+  // Codes stream in one JSON line per verified vault+item as `op` produces them.
   Process {
     id: batchProc
+    property int generation: -1
+    property string scope: ""
     property int windowAtStart: 0
     running: false
     command: []
     stdout: SplitParser {
-      onRead: function (line) {
-        var payload = Model.parseJson(line, null)
-        if (payload && payload.id !== undefined && payload.code !== undefined)
-          root.applyCode(payload)
-      }
+      onRead: function (line) { root.applyBatchLine(line) }
     }
     onExited: {
       if (root.codesDirty) {
@@ -445,26 +844,19 @@ Panel {
   }
 
   // Background field sweep. Runs detached from the popup lifecycle (closing
-  // the panel does not stop it) and streams three line shapes: {"probe":...}
-  // per item, {"progress":n,"total":m} per persisted batch, and a final
-  // {"ok":true,...} carrying the full probe map for one clean sync.
+  // the panel does not stop it), verifies live scope + generation before
+  // merging or emitting any batch, and propagates auth/scope failures.
   Process {
     id: sweepProc
+    property int generation: -1
+    property string scope: ""
     running: false
     command: []
     stdout: SplitParser {
-      onRead: function (line) {
-        var payload = Model.parseJson(line, null)
-        if (!payload) return
-        if (payload.probe && payload.probe.id) {
-          root.pendingProbes.push(payload.probe)
-        } else if (payload.progress !== undefined) {
-          root.sweepDone = Number(payload.progress) || 0
-          root.sweepTotal = Number(payload.total) || 0
-        }
-      }
+      onRead: function (line) { root.applySweepLine(line) }
     }
     onExited: {
+      if (!root.isCurrentReply(sweepProc) || sweepProc.scope !== root.vaultScope) return
       root.flushProbes()
       root.sweepDone = -1
       root.sweepTotal = 0
@@ -474,32 +866,43 @@ Panel {
 
   Process {
     id: copyProc
+    property int generation: -1
     property string kind: ""
+    property bool fastOtp: false
+    property string scope: ""
+    property string configuredAccount: ""
+    property string itemId: ""
+    property string vaultId: ""
+    property string itemKey: ""
+    property int otpWindow: -1
+    property double expiresAtMs: 0
+    property string abortedReason: ""
     running: false
+    stdinEnabled: false
     command: []
     stdout: StdioCollector { id: copyOut; waitForEnd: true }
+    onStarted: root.writeCopyStdin()
     onExited: root.applyCopy(copyProc.kind, copyOut.text)
   }
 
   Process {
-    id: updateProc
-    running: false
+    id: authProc
+    property int generation: -1
+    property string configuredAccount: ""
     command: []
-    stdout: StdioCollector { id: updateOut; waitForEnd: true }
-    onExited: root.applyUpdateCheck(updateOut.text)
+    stdout: StdioCollector { id: authOut; waitForEnd: true }
+    onExited: root.applyAuth(authOut.text)
   }
 
   Process {
-    id: applyProc
-    running: false
-    command: []
-    stdout: StdioCollector { id: applyOut; waitForEnd: true }
-    onExited: {
-      // The detached updater takes over from here; merged files reload the
-      // plugin, so this instance's job ends at having asked.
-      root.updating = false
-      root.updateInfo = null
-    }
+    id: urlProc
+    property int generation: -1
+    property string scope: ""
+    property string itemId: ""
+    property string itemKey: ""
+    property int requestId: -1
+    stdout: StdioCollector { id: urlOut; waitForEnd: true }
+    onExited: root.applyUrl(urlOut.text)
   }
 
   // --- bar icon ------------------------------------------------------------
@@ -512,25 +915,12 @@ Panel {
     active: root.opened
     tooltipText: {
       var label = root.records.length > 0 ? "1Password · " + root.records.length + " items" : "1Password"
-      return root.updateInfo ? label + " · update available" : label
+      return label
     }
     onPressed: function (b) {
       if (b === Qt.RightButton) root.loadIndex(true)
       else root.toggle()
     }
-  }
-
-  // Update-pending dot, riding the bar icon's corner.
-  Rectangle {
-    visible: root.updateInfo !== null
-    width: Style.space(6)
-    height: width
-    radius: width / 2
-    anchors.top: button.top
-    anchors.right: button.right
-    anchors.topMargin: Style.space(3)
-    anchors.rightMargin: Style.space(2)
-    color: Color.accent
   }
 
   // --- panel ---------------------------------------------------------------
@@ -647,15 +1037,12 @@ Panel {
               root.onlyOtp = !root.onlyOtp; event.accepted = true; return
             }
             if (ctrl && event.key === Qt.Key_O) {
-              root.openUrl(); event.accepted = true; return
-            }
-            if (ctrl && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_R) {
-              // Ctrl+Shift+U would be the obvious pick, but input methods
-              // claim it for Unicode entry; Shift+R reads as "refresh, hard".
-              root.applyUpdate(); event.accepted = true; return
+              event.accepted = true
+              root.openUrl(event.isAutoRepeat === true)
+              return
             }
             if (ctrl && event.key === Qt.Key_R) {
-              root.loadIndex(true); root.checkUpdate(true); event.accepted = true; return
+              root.loadIndex(true); event.accepted = true; return
             }
           }
         }
@@ -705,6 +1092,7 @@ Panel {
 
         Text {
           id: emptyState
+          textFormat: Text.PlainText
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: itemsHeader.bottom
@@ -752,7 +1140,8 @@ Panel {
             required property var modelData
 
             readonly property bool selected: index === root.selectedIndex
-            readonly property var probe: root.probes[modelData.id] || null
+            readonly property string itemKey: Model.itemKey(modelData)
+            readonly property var probe: root.probes[itemKey] || null
             readonly property bool hasOtp: probe !== null && probe.hasOtp === true
 
             width: ListView.view.width
@@ -812,6 +1201,7 @@ Panel {
                 Text {
                   width: parent.width
                   text: row.modelData.title || "(untitled)"
+                  textFormat: Text.PlainText
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -821,6 +1211,7 @@ Panel {
                 Text {
                   width: parent.width
                   text: Model.subtitleFor(row.modelData, root.showVault)
+                  textFormat: Text.PlainText
                   visible: text !== ""
                   height: visible ? implicitHeight : 0
                   color: root.dim
@@ -875,7 +1266,7 @@ Panel {
               readonly property color tint: expiring ? root.urgent : (row.selected || containsMouse ? root.foreground : root.dim)
               // Every visible 2FA row renders its code — they all come from
               // one bulk `op` call per 30s window, not one call per row.
-              readonly property string code: Model.groupCode(root.codes[row.modelData.id] || "")
+              readonly property string code: Model.groupCode(root.codes[row.itemKey] || "")
 
               Rectangle {
                 anchors.fill: parent
@@ -942,6 +1333,7 @@ Panel {
                 // The code once it has arrived, the label until then. Same
                 // slot either way so the row never jumps.
                 Text {
+                  textFormat: Text.PlainText
                   text: otpZone.code !== "" ? otpZone.code : "TOTP"
                   color: otpZone.containsMouse || row.selected ? root.foreground : root.dim
                   font.family: root.fontFamily
@@ -974,27 +1366,11 @@ Panel {
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.bottom: parent.bottom
-          color: root.updateInfo ? root.foreground : root.dim
+          color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
-          // The update line borrows the hints slot: it is footer-grade info,
-          // and the shortcut list is one keystroke away (clear the update).
-          text: {
-            if (root.updating) return "Updating plugin…"
-            if (root.updateInfo) {
-              var n = Number(root.updateInfo.commits) || 0
-              return "↑ Plugin update available (" + n + (n === 1 ? " commit" : " commits") + ")   click or Ctrl+Shift+R"
-            }
-            return "↵ password   ^U user   ^T code   ^2 2FA   ^O open   ^R refresh"
-          }
-
-          MouseArea {
-            anchors.fill: parent
-            enabled: root.updateInfo !== null && !root.updating
-            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-            onClicked: root.applyUpdate()
-          }
+          text: "↵ password   ^U user   ^T code   ^2 2FA   ^O open   ^R refresh"
         }
       }
     }
