@@ -25,6 +25,7 @@ test("fork manifest and panel use the hferreira23 namespace and retain MIT", () 
 function panel(overrides = {}) {
   let clock = 10000
   let statusRestarts = 0
+  let probeRestarts = 0
   let urlTimerRunning = false
   const root = {
     opened: true, vaultGeneration: 3, vaultScope: "scope-a", accountRef: "USER1",
@@ -42,10 +43,17 @@ function panel(overrides = {}) {
     root.indexedConfiguredAccount = root.configuredAccount
   const launched = []
   const copyStdinWrites = []
+  let pointerGateResets = 0
+  const positionedAt = []
   const statusTimer = { restart() { statusRestarts++ } }
+  const probeTimer = { restart() { probeRestarts++ }, stop() {} }
   const urlConfirmTimer = {
     restart() { urlTimerRunning = true },
     stop() { urlTimerRunning = false }
+  }
+  const pointerGate = { reset() { pointerGateResets++ } }
+  const listView = {
+    positionViewAtIndex(index, mode) { positionedAt.push({ index, mode }) }
   }
   const copyProc = {
     generation: 3, kind: "", fastOtp: false, scope: "", configuredAccount: "",
@@ -55,7 +63,8 @@ function panel(overrides = {}) {
   }
   const context = vm.createContext({
     root, Model, searchField: { text: "" },
-    statusTimer, urlConfirmTimer,
+    statusTimer, probeTimer, urlConfirmTimer, pointerGate, listView,
+    ListView: { Contain: "Contain" },
     batchProc: { windowAtStart: root.otpWindow, generation: 3, scope: root.vaultScope, running: false },
     indexProc: { generation: 3, configuredAccount: root.configuredAccount, running: false },
     probeProc: { generation: 3, scope: root.vaultScope, running: false },
@@ -68,7 +77,7 @@ function panel(overrides = {}) {
   for (const name of [
     "nowMs", "bridgeArgs", "clearPendingUrl", "handleConfiguredAccountChanged",
     "dropCodes", "forgetVault", "isCurrentReply", "isAuthFailureCode",
-    "setStatus", "syncCodes", "applyBatchLine", "applyCode", "loadIndex",
+    "setStatus", "moveCursor", "syncCodes", "applyBatchLine", "applyCode", "loadIndex",
     "probeCurrent", "mergeProbe", "applyProbe", "applySweepLine", "flushProbes",
     "applyIndex", "fastOtpCandidate", "startFreshCopy", "copyField",
     "copyPrimary", "copySecondary",
@@ -89,10 +98,12 @@ function panel(overrides = {}) {
   root.nowMs = () => clock
   root.close = () => { root.opened = false; root.forgetVault() }
   return {
-    root, context, launched, copyStdinWrites,
+    root, context, launched, copyStdinWrites, positionedAt,
     advance(ms) { clock += ms },
     get statusRestarts() { return statusRestarts },
-    get urlTimerRunning() { return urlTimerRunning }
+    get probeRestarts() { return probeRestarts },
+    get urlTimerRunning() { return urlTimerRunning },
+    get pointerGateResets() { return pointerGateResets }
   }
 }
 
@@ -653,4 +664,64 @@ test("primary and secondary copy dispatch by category for notes, SSH keys, and l
   assert.match(source, /ctrl && shift && event\.key === Qt\.Key_K[\s\S]{0,60}root\.copyField\("ssh-private-key"\)/)
   assert.match(source, /ctrl && event\.key === Qt\.Key_K[\s\S]{0,60}root\.copyField\("ssh-public-key"\)/)
   assert.match(source, /mouse\.button === Qt\.RightButton \|\| mouse\.button === Qt\.MiddleButton[\s\S]{0,60}root\.copySecondary\(\)[\s\S]{0,40}root\.copyPrimary\(\)/)
+})
+
+test("secret list uses Omarchy WheelScroll and PointerMoveGate to improve scroll speed without hover churn", () => {
+  const state = panel({
+    selectedIndex: 0,
+    results: [
+      { id: "a", vaultId: "v1" },
+      { id: "b", vaultId: "v1" },
+      { id: "c", vaultId: "v1" }
+    ]
+  })
+  state.root.moveCursor(2)
+  assert.equal(state.root.selectedIndex, 2)
+  assert.equal(state.pointerGateResets, 1)
+  assert.deepEqual(state.positionedAt, [{ index: 2, mode: "Contain" }])
+
+  // Empty results are a no-op and do not touch pointerGate or listView.
+  const empty = panel({ selectedIndex: 0, results: [] })
+  empty.root.moveCursor(1)
+  assert.equal(empty.pointerGateResets, 0)
+  assert.equal(empty.positionedAt.length, 0)
+
+  // Execute the actual onResultsChanged handler block from Panel.qml: model
+  // updates (index load, probe flush, filter toggle, query change) reset
+  // pointerGate, clamp selectedIndex, and restart probeTimer without redundant
+  // resets in searchField.onTextChanged.
+  const onResultsStart = source.indexOf("onResultsChanged:")
+  assert.notEqual(onResultsStart, -1)
+  let onResultsEnd = source.indexOf("{", onResultsStart)
+  let depth = 1
+  while (depth) {
+    const ch = source[++onResultsEnd]
+    if (ch === "{") depth++
+    if (ch === "}") depth--
+  }
+  const onResultsBody = source.slice(source.indexOf("{", onResultsStart) + 1, onResultsEnd)
+  const mutated = panel({
+    selectedIndex: 4,
+    results: [{ id: "only", vaultId: "v1" }]
+  })
+  vm.runInContext(`(function () { ${onResultsBody} })()`, mutated.context)
+  assert.equal(mutated.pointerGateResets, 1)
+  assert.equal(mutated.root.selectedIndex, 0)
+  assert.equal(mutated.probeRestarts, 1)
+
+  // searchField.onTextChanged relies on onResultsChanged rather than double-resetting.
+  const onTextBlock = source.slice(source.indexOf("onTextChanged:"), source.indexOf("Keys.onPressed:"))
+  assert.doesNotMatch(onTextBlock, /pointerGate\.reset/)
+
+  // QML wiring: WheelScroll + PointerMoveGate + vertical flick + recycled delegates.
+  assert.match(source, /PointerMoveGate\s*\{\s*id:\s*pointerGate\s+referenceItem:\s*listView\s*\}/)
+  assert.match(source, /flickableDirection:\s*Flickable\.VerticalFlick/)
+  assert.match(source, /reuseItems:\s*true/)
+  assert.match(source, /WheelScroll\s*\{\s*flickable:\s*listView\s+stepHeight:\s*Style\.space\(44\)\s+gate:\s*pointerGate\s*\}/)
+
+  // Both delegate MouseAreas gate hover selection through pointerGate.moved(...)
+  // instead of mutating selectedIndex from onContainsMouseChanged during scroll.
+  assert.match(source, /if\s*\(pointerGate\.moved\(loginZone,\s*mouse\)\)\s*root\.selectedIndex\s*=\s*row\.index/)
+  assert.match(source, /if\s*\(pointerGate\.moved\(otpZone,\s*mouse\)\)\s*root\.selectedIndex\s*=\s*row\.index/)
+  assert.doesNotMatch(source, /onContainsMouseChanged:\s*if\s*\(containsMouse\)\s*root\.selectedIndex/)
 })
