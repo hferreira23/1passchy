@@ -32,26 +32,41 @@ rows or late replies may surface.
 
 **Priority:** P1, conditional · **Depends on:** M1 and O1
 
-**Start at:** `cmd_index`, `_cli_cache_command`, and `cache_read_index`.
+**Start at:** `cmd_index` and `cmd_status` in `op-bridge`; reuse
+`resolve_auth_scope` and `cache_read_index` in `security.py`.
 The shell bridge currently uses separate Python and `jq` invocations for
-authorization, cache lookup, and result formatting.
+authorization, cache lookup, and result formatting. Moving the orchestration
+into Python reduces local process launches and JSON round trips. It does not
+speed up `op` itself or depend on Python 3.14-specific features.
 
-1. Compare local subprocess and JSON time with the live CLI wait on a warm
-   cache. If this local overhead is not material, record the result and stop.
-2. Prototype consolidating authorization and validated cache lookup/reply
-   formatting in one short-lived helper; reuse the existing scope/cache logic.
-   Preserve `op-bridge index` arguments and response shape. Keep cold-refresh
-   flow intact unless the same measured hotspot warrants changing it.
-3. Compare before/after command calls and latency at both small and large
-   fixture sizes. Avoid a daemon or a second retained copy of vault metadata
-   just to eliminate process startup.
+1. **Baseline.** Separate local subprocess and JSON time from time waiting on
+   `op`. Compare warm opens with automatic and pinned accounts, plus status
+   polling, using the same interpreter and small and large fixtures. If local
+   overhead is negligible and the current code has no concrete maintainability
+   problem, record the result and stop.
+2. **Pilot.** Keep the `op-bridge` executable and preserve arguments, JSON
+   output, and exit codes. Route warm `index` and `status` through short-lived
+   Python code that calls the existing authorization and cache functions
+   directly. Carry verified scope as structured data and serialize the reply
+   once. Keep cold and forced refresh behavior, and avoid redoing live checks
+   on cache misses during the transition.
+3. **Expand only after review.** Compare local process count, `op` call count,
+   and median/tail latency before and after. If the pilot materially improves
+   latency or demonstrably simplifies security-critical code without slowing
+   it down, consider porting other commands one at a time. Leave `copy` and
+   `sweep` outside the pilot. Keep the clipboard helper separately executed so
+   it receives only the selected bytes and never inherits the full revealed
+   item response. Do not introduce a daemon or retain an extra metadata copy.
 
-**Accept when:** the cache-hit median and tail improve beyond measurement
-noise, existing CLI call budgets are preserved or better, and no wait moves
-under a cache lock that previously avoided it. Keep post-fetch scope and
-generation validation, atomic writes, and safe failure behavior.
+**Accept when:** the pilot meets the latency or maintainability criterion
+above, preserves existing `op` call budgets, and does not move CLI waits under
+a cache lock. Keep live authorization before returning cached rows, current
+account resolution, post-fetch scope and generation checks, atomic writes,
+and fail-closed behavior.
 
 **Regression checks:** `tests/test_security.py` already covers warm/cold call
-budgets, failed refreshes, stale generation and post-fetch revocation. Run it
-with `python3 -B -m unittest discover -s tests -v`; run the panel tests when
-the UI contract changes.
+budgets, failed refreshes, stale generation and post-fetch revocation. Compare
+old and new `index`/`status` responses and exit statuses for warm, cold, locked,
+scope-changed, and missing-CLI cases. Run
+`python3 -B -m unittest discover -s tests -v` and
+`node --test tests/panel.test.cjs`.
