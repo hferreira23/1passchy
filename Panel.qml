@@ -233,12 +233,14 @@ Panel {
     root.selectedIndex = 0
     root.statusMessage = ""
     root.statusIsError = false
+    if (pointerGate) pointerGate.reset()
     if (searchField) searchField.text = ""
     root.loadIndex(false)
     Qt.callLater(function () { if (root.opened) searchField.forceActiveFocus() })
   }
 
   onResultsChanged: {
+    if (pointerGate) pointerGate.reset()
     root.selectedIndex = Model.clampIndex(root.selectedIndex, root.results.length)
     probeTimer.restart()
   }
@@ -747,6 +749,7 @@ Panel {
 
   function moveCursor(delta) {
     if (root.results.length === 0) return
+    if (pointerGate) pointerGate.reset()
     root.selectedIndex = Model.moveIndex(root.selectedIndex, delta, root.results.length)
     listView.positionViewAtIndex(root.selectedIndex, ListView.Contain)
   }
@@ -1136,6 +1139,11 @@ Panel {
           }
         }
 
+        PointerMoveGate {
+          id: pointerGate
+          referenceItem: listView
+        }
+
         ListView {
           id: listView
           anchors.left: parent.left
@@ -1150,11 +1158,23 @@ Panel {
           currentIndex: root.selectedIndex
           highlightMoveDuration: 0
           boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
           interactive: contentHeight > height
           spacing: Style.space(2)
           // Rings carry a layered Shape each; recycling delegates on scroll
           // beats re-creating those FBOs row by row.
           reuseItems: true
+
+          // Match Omarchy's first-party list scrolling: scales touchpad
+          // pixelDelta by Style.touchpadScrollFactor, advances ~3 secret rows
+          // per wheel notch, and resets pointerGate so rows sliding under a
+          // stationary cursor do not churn selection, probe timers, or pending
+          // URL confirmations.
+          WheelScroll {
+            flickable: listView
+            stepHeight: Style.space(44)
+            gate: pointerGate
+          }
 
           delegate: Item {
             id: row
@@ -1192,7 +1212,9 @@ Panel {
               // public key); right/middle button copies username (or SSH
               // private key on SSH key items).
               acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
-              onContainsMouseChanged: if (containsMouse) root.selectedIndex = row.index
+              onPositionChanged: function (mouse) {
+                if (pointerGate.moved(loginZone, mouse)) root.selectedIndex = row.index
+              }
               onClicked: function (mouse) {
                 root.selectedIndex = row.index
                 if (mouse.button === Qt.RightButton || mouse.button === Qt.MiddleButton)
@@ -1277,7 +1299,9 @@ Panel {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               acceptedButtons: Qt.LeftButton
-              onContainsMouseChanged: if (containsMouse) root.selectedIndex = row.index
+              onPositionChanged: function (mouse) {
+                if (pointerGate.moved(otpZone, mouse)) root.selectedIndex = row.index
+              }
               onClicked: {
                 root.selectedIndex = row.index
                 root.copyField("otp")
