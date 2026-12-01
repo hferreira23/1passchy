@@ -72,6 +72,11 @@ jobs:
       - name: op-bridge syntax check
         run: bash -n op-bridge
 
+      - name: Security regression tests (mock vault and clipboard)
+        run: |
+          python3 -m unittest discover -s tests -v
+          node --test tests/panel.test.cjs
+
       - name: op-bridge shellcheck
         run: |
           sudo apt-get install -y -qq shellcheck > /dev/null

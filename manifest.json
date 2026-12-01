@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "id": "io.github.rafaelsantana6.1passchy",
-  "name": "1Passchy",
+  "id": "io.github.hferreira23.1passchy",
+  "name": "1Passchy (hferreira23 fork)",
   "version": "0.3.1",
-  "author": "Rafael Santana",
+  "author": "hferreira23",
   "license": "MIT",
-  "description": "Read-only 1Password access from the Omarchy bar: search items, copy password, username, or TOTP without the secret ever entering the shell process.",
+  "description": "Read-only 1Password access with account- and vault-scoped RAM-only metadata caches, structured field selection, and expiring sensitive clipboard copies. Live TOTP codes are displayed in the shell.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "1Passchy",
+    "displayName": "1Passchy (hferreira23 fork)",
     "description": "Search your 1Password vaults from the bar and copy a password, username, or one-time code.",
     "category": "Security",
     "aliases": [
@@ -35,7 +35,8 @@
       "wipeSeconds": 30,
       "indexTtlMinutes": 15,
       "showVault": false,
-      "maxResults": 200
+      "maxResults": 200,
+      "account": ""
     },
     "schema": [
       {
@@ -53,7 +54,7 @@
         "max": 600,
         "step": 5,
         "defaultValue": 30,
-        "description": "How long a copied secret stays on the clipboard. 0 disables clearing. Nothing is cleared if you copied something else in the meantime."
+        "description": "How long this plugin's clipboard source stays alive. 0 disables expiry. A newer clipboard copy is never cleared."
       },
       {
         "key": "indexTtlMinutes",
@@ -63,7 +64,7 @@
         "max": 1440,
         "step": 5,
         "defaultValue": 15,
-        "description": "Item titles are cached locally so the panel opens instantly. Only titles and URLs are cached, never secrets."
+        "description": "Metadata is cached in private RAM-backed runtime storage, bound to the verified CLI account, user and accessible vaults. Full URLs and field references are never cached."
       },
       {
         "key": "showVault",
@@ -81,6 +82,13 @@
         "step": 20,
         "defaultValue": 200,
         "description": "How many matching rows to render at once."
+      },
+      {
+        "key": "account",
+        "type": "string",
+        "label": "1Password account (optional)",
+        "defaultValue": "",
+        "description": "Pin a specific 1Password account shorthand, sign-in address, account ID, or user ID. Leave empty to use the active CLI account or OP_ACCOUNT."
       }
     ]
   }

@@ -1,192 +1,346 @@
-# 1Passchy
+# 1Passchy — hferreira23's security-focused fork
 
-Read-only 1Password access from the Omarchy bar. Search your vaults, watch
-live 2FA codes tick down on screen, and copy a password, a username, or a
-one-time code — without secrets ever entering the shell process.
+Read-only 1Password access from the Omarchy bar: search items, display live
+one-time codes, and copy passwords, usernames, or codes.
+
+**This is [hferreira23's fork](https://github.com/hferreira23/1passchy) of
+[1Passchy](https://github.com/rafaelsantana6/1passchy), originally developed by
+[Rafael Santana](https://github.com/rafaelsantana6).** Credit for the original
+plugin, interface, and foundation belongs to Rafael. This fork adds security
+hardening and reduces repeated CLI calls; it is not an official 1Password product.
+The project remains **MIT licensed**, with the original copyright preserved.
 
 ![MIT license](https://img.shields.io/badge/license-MIT-green)
 ![Omarchy plugin](https://img.shields.io/badge/omarchy-plugin-blue)
 
-<img src="preview.png" width="420" alt="1Password panel showing 2FA logins with live codes and countdown rings">
+<img src="preview.png" width="420" alt="1Password panel showing demo logins with live codes and countdown rings">
 
 **Contents:** [Features](#features) · [Requirements](#requirements) ·
 [Install](#install) · [Usage](#usage) · [Settings](#settings) ·
-[How secrets are handled](#how-secrets-are-handled) ·
-[External dependencies and state](#external-dependencies-and-state) ·
-[Releases](#releases) · [Dependency updates](#dependency-updates) ·
-[Uninstalling](#uninstalling) · [Troubleshooting](#troubleshooting) ·
-[Development](#development) · [Known limits](#known-limits)
+[Security model](#security-model) · [Runtime state](#runtime-state) ·
+[Breaking changes and migration](#breaking-changes-and-migration) ·
+[Bridge commands](#bridge-commands) · [Releases](#releases) ·
+[Dependency updates](#dependency-updates) · [Updating](#updating) ·
+[Troubleshooting](#troubleshooting) · [Development](#development) ·
+[Known limits](#known-limits) · [Uninstalling](#uninstalling) ·
+[Credits and license](#credits-and-license)
 
 ## Features
 
-- **Live 2FA codes, always on screen.** Every visible 2FA row renders its
-  current code next to a ring counting down the 30-second window. All codes
-  come from a single bulk `op` call per window and refresh the moment the
-  window rolls.
-- **"Only 2FA" by default.** Getting a code is what a password panel is
-  opened for most, so the list opens straight to your 2FA logins. One switch
-  (or `Ctrl+2`) flips to the full vault.
-- **Fast fuzzy search** over titles, usernames and hostnames. Accent-folded
-  (`conexao` finds `Conexão`), and every word must match — `goog rafael`
-  narrows instead of widening.
-- **One-click copy.** Click a row for the password, right-click for the
-  username, click the TOTP zone for the code. All keyboard-driven too.
-- **Clipboard hygiene.** Copies are marked sensitive (skipped by Omarchy's
-  clipboard history) and auto-cleared after 30s — unless you copied something
-  else in the meantime.
-- **Nothing to migrate, nothing new to trust.** Your items, master password,
-  biometric unlock and session all stay inside 1Password; this plugin is a
-  front-end for the official `op` CLI. Read-only by design: no create, edit,
-  or delete path exists anywhere in it.
-- **Instant on a 1000-item vault.** Item titles are cached, and a one-time
-  background sweep (parallel bulk probing, progress in the header) learns
-  which items carry a code; afterwards only edited items are ever re-checked.
+- **Searchable metadata:** accent-folded, multi-word fuzzy search over titles,
+  usernames/subtitles, and hostnames. Every query word must match.
+- **Live one-time codes:** bulk fetches request up to 24 matching OTP items per
+  batch, with a countdown based on a 30-second window.
+- **2FA-first view:** show only items with OTP fields by default; switch to the
+  full item list without changing the saved default.
+- **Mouse and keyboard copying:** passwords and usernames are fetched on demand.
+  A verified displayed code can be copied without another `op` call.
+- **Expiring clipboard source:** the panel defaults to 30 seconds. Expiry stops
+  only its own `wl-copy` source and does not clear a newer selection.
+- **Session-scoped metadata:** private RAM-backed caches minimize stored metadata
+  and bind it to the verified CLI account, user, and accessible vaults.
+- **Explicit URL opening:** fetch a destination on demand, show its ASCII
+  scheme/hostname/port, and require a second intentional action to open it.
+
+The plugin has no item create, edit, or delete commands. It is nevertheless
+trusted, unsandboxed code: "read-only" describes the implementation, not a
+permission boundary enforced by 1Password.
 
 ## Requirements
 
-| Dependency | Why |
+| Dependency | Purpose |
 |---|---|
-| [1Password desktop app](https://1password.com/downloads/linux) | Owns unlocking. The plugin never sees your master password. |
-| `1password-cli` (`op` 2.x) | The only thing that ever touches a secret. |
-| `wl-clipboard` | `wl-copy --sensitive`, so copies stay out of clipboard history. |
-| `jq` | Parses `op` output inside the helper script. |
+| Omarchy with its Quickshell plugin/bar API | Hosts `Panel.qml` and the plugin settings. |
+| [1Password desktop app](https://1password.com/downloads/linux) | Handles unlocking and CLI integration. |
+| `1password-cli` (`op` 2.x) | Supplies account identity, vault access, items, and codes. |
+| `wl-clipboard` 2.3+ | Provides `wl-copy --sensitive` on Wayland. |
+| Python 3.9+ on Linux with pidfd support | Validates storage, authorization, fields, URLs, and clipboard ownership. |
+| `jq`, Bash, GNU coreutils, `flock` | Bridge JSON processing, timeouts, filesystem operations, and locking. |
+| `xdg-open` | Opens a confirmed HTTP(S) URL. |
+| Private, user-owned RAM-backed runtime directory | Required for metadata caches and clipboard staging; no disk-backed fallback. |
+
+On Omarchy/Arch, install missing runtime packages through your usual package
+manager. The main package names are:
 
 ```bash
-sudo pacman -S 1password 1password-cli wl-clipboard jq
+sudo pacman -S 1password 1password-cli wl-clipboard jq python xdg-utils
 ```
 
-Then enable **Settings → Developer → Integrate with 1Password CLI** in the
-1Password desktop app, and verify with:
+In the 1Password desktop app, enable **Settings → Developer → Integrate with
+1Password CLI**. Check vault access with:
 
 ```bash
 op vault list
 ```
 
-If that prints your vaults, the plugin will work. (Note: `op whoami` reports
-"account is not signed in" even when everything is fine — with desktop
-integration the session is minted per command, so it is not a useful health
-check. The plugin does not use it.)
+This is a useful diagnostic, not a complete plugin authorization test. The helper
+also verifies account/user identity: it tries `op whoami --format=json`, then
+desktop-integration fallbacks using unambiguous `op account list` data or
+`op account get` plus `op user get --me`. It pins the verified user UUID for a live
+vault check. Missing or ambiguous identity fails closed. With multiple accounts,
+set the plugin's **1Password account** explicitly if necessary.
 
 ## Install
 
+Review the source before enabling it: plugins execute with your user privileges.
+
 ```bash
-omarchy plugin add https://github.com/rafaelsantana6/1passchy.git --enable
-omarchy bar put io.github.rafaelsantana6.1passchy --section right
+omarchy plugin add https://github.com/hferreira23/1passchy.git --enable
+omarchy bar put io.github.hferreira23.1passchy --section right
 ```
 
-Optional keybinding in `~/.config/hypr/bindings.conf`:
+The fork's plugin ID is `io.github.hferreira23.1passchy`, and its display name is
+**1Passchy (hferreira23 fork)**. It has a separate installation, settings, IPC
+target, and runtime cache from the original plugin. If an older copy is already
+installed, see [migration](#breaking-changes-and-migration) first.
 
-```
-bindd = SUPER, P, 1Password, exec, omarchy-shell io.github.rafaelsantana6.1passchy toggle
+To bind a key, configure your Hyprland version to execute:
+
+```bash
+omarchy-shell io.github.hferreira23.1passchy toggle
 ```
 
-On first open the plugin indexes your vault (a few seconds) and starts a
-background sweep to learn which items carry a 2FA code (about two minutes per
-thousand items, shown as "Scanning 2FA n/m" in the header). Both are one-time
-costs; every later open is instant.
+On installations using `~/.config/hypr/bindings.conf`, for example:
+
+```ini
+bindd = SUPER, P, 1Password (hferreira23), exec, omarchy-shell io.github.hferreira23.1passchy toggle
+```
+
+First open builds an index and probes items for OTP fields in the background.
+Later opens still verify authorization before displaying cached metadata.
+Index expiry, item edits, forced refreshes, and a new login session can require
+more work; opening is not guaranteed to be instantaneous.
 
 ## Usage
 
-Click the key icon (or hit your keybind) and start typing.
+Click the bar's key icon or use your binding, then type to search.
 
 | Key | Action |
 |---|---|
-| type | filter |
-| `↑` `↓` `PgUp` `PgDn` | move selection |
-| `Enter` | copy password |
-| `Ctrl+U` | copy username |
-| `Ctrl+T` | copy one-time code |
-| `Ctrl+F` | focus the search field (selects the current query) |
-| `Ctrl+2` | toggle the "only 2FA" filter |
-| `Ctrl+O` | open the item's URL |
-| `Ctrl+R` | rebuild the index |
-| `Esc` | close |
+| `↑` / `↓`, `PgUp` / `PgDn` | Move selection. |
+| `Enter` | Copy the selected password. |
+| `Ctrl+U` | Copy the username. |
+| `Ctrl+T` | Copy a one-time code. |
+| `Ctrl+F` | Focus search and select its current text. |
+| `Ctrl+2` | Toggle the OTP-only filter. |
+| `Ctrl+O` | Fetch/preview a URL; press again intentionally within four seconds to open. |
+| `Ctrl+R` | Rebuild the index and refresh OTP discovery. |
+| `Esc` | Close the panel. |
 
-Mouse: click a row to copy its password, right-click it for the username
-(middle-click still works as an alias). Right-clicking the bar icon rebuilds
-the index.
+Click a row to copy its password; right-click or middle-click it for its username.
+Click the row's OTP zone to copy the code. Right-clicking the bar icon rebuilds
+the index. Copy operations can fail when the corresponding field is absent,
+empty, ambiguous, or has an unexpected type.
 
-A row is split in two. Left of the divider is the login. Right of it, on
-items that carry a one-time code, is the TOTP zone — a ring counting down the
-current 30-second window, the live code, and the seconds left. Clicking
-anywhere in that zone copies the code.
-
-By default the list shows only logins that carry a one-time code. The switch
-riding the section header (or `Ctrl+2`) flips to the full vault for the rest
-of the session; the persistent default lives in Setup → Plugins.
-
-Codes are fetched for the first 24 results — enough for the screen and then
-some. Rows past that show the ring without a code until the list is narrowed,
-and clicking them still copies.
+Codes are requested in batches of at most 24 matching OTP items. Rows may have an
+OTP indicator before a code is available; copying then falls back to a fresh CLI
+request. Search changes and window rollovers can trigger another batch.
 
 <p>
-  <img src="screenshots/search.png" width="340" alt="Search filtering to matching 2FA logins with their codes">
-  <img src="screenshots/full-vault.png" width="340" alt="Full vault view mixing items with and without a one-time code">
+  <img src="screenshots/search.png" width="340" alt="Search filtering demo logins with one-time codes">
+  <img src="screenshots/full-vault.png" width="340" alt="Demo vault mixing items with and without one-time codes">
 </p>
 
-*All screenshots show a demo vault — no real accounts.*
+The bundled screenshots show a demo vault and may differ from the current UI.
 
 ## Settings
 
-Configurable from Setup → Plugins:
+Configured in **Setup → Plugins**, as declared by `manifest.json`:
 
-| Setting | Default | What it does |
+| Setting (key) | Default | Behavior |
 |---|---|---|
-| Only show logins with 2FA | on | List only items with a one-time code. The in-panel switch and `Ctrl+2` override it per session. |
-| Clear clipboard after | 30s | `0` disables. A copy you made in the meantime is never clobbered. |
-| Item index cache | 15 min | How long titles are cached before a refresh. |
-| Show vault name | off | Print the vault on each row. |
-| Max results | 200 | How many rows to render at once. |
+| Only show logins with 2FA (`onlyOtp`) | `true` | Default filter; the panel switch overrides it for the session. |
+| Clear clipboard after (`wipeSeconds`) | `30` seconds | Range 0–600; `0` disables source expiry. Does not erase copies retained by other clients. |
+| Item index cache (`indexTtlMinutes`) | `15` minutes | Range 1–1440; cached reads still require live authorization. |
+| Show vault name (`showVault`) | `false` | Include the vault in row subtitles. |
+| Max results (`maxResults`) | `200` | Range 20–1000; limits rendered matches, not indexed items. |
+| 1Password account (`account`) | empty | Optional account shorthand, sign-in address, account ID, or user ID; otherwise uses the CLI default or `OP_ACCOUNT`. |
 
-## How secrets are handled
+Changing the account while open clears the current view and blocks item actions
+until the new scope loads. Already-running CLI requests cannot be revoked
+retroactively; stale panel replies and cache publications are rejected.
 
-The Omarchy shell is one long-lived, unsandboxed process that hosts every
-plugin. A password assigned to a QML property would stay resident in that
-process until you log out. So this plugin never puts one there.
+## Security model
 
-Everything sensitive happens in `op-bridge`, a short-lived helper the panel
-spawns per action:
+### Secret handling and clipboard
 
-- **Passwords and usernames never cross into QML.** `op-bridge copy` pipes
-  the value from `op` straight into `wl-copy` and prints only `{"ok":true}`.
-  The panel learns whether a copy succeeded, never what was copied.
-- **The displayed one-time codes are the one exception.** Rendering codes
-  next to their countdown means they have to reach the panel, so they live in
-  QML strings while the panel is open. They are dropped when the 30-second
-  window rolls and when the panel closes, and never written to any cache. A
-  one-time code is worthless within 30 seconds, which is the whole reason it
-  is the only value granted this exception — a password never gets it, and
-  neither does the TOTP *seed*: the helper reads the field's `totp` attribute
-  and never its `value`, so the seed dies inside the helper's pipeline.
-- **Secrets never appear in argv.** `/proc/<pid>/cmdline` is what `ps`
-  prints. Item IDs and field names travel as arguments; values never do.
-- **Copies are marked sensitive.** `wl-copy --sensitive` sets the
-  `x-kde-passwordManagerHint` type, which Omarchy's clipboard manager checks
-  before recording anything — without it your password would be written to
-  the clipboard history file on disk.
-- **The clipboard wipe is content-aware.** The helper stores a SHA-256 of
-  what it copied and only clears the clipboard later if that is still what is
-  on it. Copy something else in the meantime and the wipe is skipped.
-- **The caches hold no secrets.** The index stores titles, vaults and URLs;
-  the probe cache stores field names and a `hasOtp` flag. Both live as `0600`
-  files inside a `0700` directory, because which accounts you hold is worth
-  protecting even when the passwords are not there.
-- **Authentication is not reimplemented.** Unlocking is the 1Password
-  desktop app's job. The plugin calls `op` and reports what happened.
+- Passwords and TOTP seeds are not assigned to QML properties. Displayed codes
+  **do** enter QML memory; usernames/subtitles also enter the metadata index.
+- Fresh copies use `security.py` to run `op`, require a successful exit, and select
+  fields by structured type/purpose or exact field ID and optional section ID.
+  Structured responses are checked against the requested item and supplied vault.
+  Default OTP copies instead use `op item get --otp`.
+- Passwords and usernames retain their exact bytes, including trailing whitespace.
+  Only the selected bytes are piped to a freshly executed clipboard helper, so
+  its detached worker does not inherit the full revealed item response.
+- Copied values and their fingerprints are not placed in process arguments,
+  environment variables, bridge diagnostics, or bridge temporary files. Copy/OTP
+  failures use sanitized messages rather than raw CLI stderr.
+- `wl-copy --sensitive` requests exclusion from compatible clipboard managers.
+  **It is a hint, not access control or a guarantee against history/sync.**
+- A Linux worker supervises its own `wl-copy` process. At expiry it terminates
+  that source, without reading the clipboard, hashing the copied value, or
+  clearing a later selection. Clipboard staging files are private and RAM-backed.
 
-## External dependencies and state
+Displayed-code copying is an explicit performance/security tradeoff. When the
+panel has a current verified code with at least two seconds left, it rechecks the
+panel generation, item, account, scope, and deadline, then sends
+`{code, expiresAtMs}` over stdin to `copy-otp-stdin`. The helper checks format and
+expiry but **does not authenticate with `op` again**. Otherwise the panel uses a
+fresh OTP copy request. The deadline validates freshness at copy time; clipboard
+source lifetime is still governed by `wipeSeconds`, not the code's deadline.
 
-Tools invoked at runtime: `op`, `wl-copy`/`wl-paste`, `jq`, `sha256sum`,
-`xdg-open` (only for `Ctrl+O`), and standard coreutils. No file outside the
-plugin's own state directory is ever modified.
+### Authorization, caches, and display
 
-State lives in `~/.local/state/omarchy-1passchy/` (`0700`):
+- Identity resolution and vault authorization share a 15-second monotonic
+  deadline. Item/identity/permission fetches request `--cache=false`; actual CLI
+  cache-bypass behavior remains controlled by `op`.
+- While open, the panel polls status every five seconds. A private verified
+  identity binding lets follow-up checks use one pinned live vault-list call.
+  Scope-bound `sweep`, `otp-batch`, and `url` requests can reuse a successful
+  authorization check for up to three seconds. Cached index/probe reads still
+  require a live check.
+- Versioned caches are bound to account, user, vault access, and a generation
+  counter. Locking, atomic publication, and post-fetch checks prevent invalidated
+  work from reviving old cache data. Probe records contain only discovery time
+  and the OTP-presence flag, keyed by `vaultId:itemId`.
+- Close, detected lock, account/scope changes, and OTP window rollovers discard
+  the relevant panel references. Detection is not instantaneous: polling and CLI
+  deadlines apply, and desktop UI account focus alone is not the CLI identity.
+- Vault-controlled row text is rendered as plain text, and status text is
+  neutralized before use in host labels.
+- URLs are fetched only on demand. Only absolute HTTP(S) URLs without embedded
+  credentials are accepted. The preview uses an ASCII hostname; selection
+  changes, close/lock, expiry, and stale replies invalidate confirmation.
+  Auto-repeat is not a second confirmation.
 
-| File | Contents |
+**Trust limits:** Omarchy plugins share a long-lived, unsandboxed shell process.
+This code cannot protect against malicious plugins, a compromised session, or
+clipboard consumers that keep copies. RAM-backed data may reach swap, hibernation
+images, or core dumps; dropped references do not guarantee memory zeroization.
+TOTP server tolerance can outlast the displayed countdown.
+
+Confirmed full URLs, including paths/queries/fragments, are passed to `xdg-open`
+in argv and may appear in process listings. Browser redirects are not checked.
+Neither this fork nor manifest validation constitutes a formal security audit.
+
+## Runtime state
+
+State lives in `$XDG_RUNTIME_DIR/io.github.hferreira23.1passchy/`, defaulting to
+`/run/user/<uid>/io.github.hferreira23.1passchy/` when the variable is unset.
+The runtime parent must be user-owned, private, and on `tmpfs` or `ramfs`; the
+plugin directory must also be private and not a symlink. Unsafe storage is
+refused, not redirected to disk or `/tmp`. Cache files are mode `0600`;
+directories are `0700`.
+
+| File/directory | Purpose |
 |---|---|
-| `index.json` | Item titles, vaults, URLs — no secrets |
-| `probes.json` | Per-item field names and `hasOtp` flags — no secrets |
-| `sweep.lock` | Empty lockfile preventing concurrent sweeps |
+| `index.json` | Scoped item IDs, titles, subtitles/usernames, vault names/IDs, categories, update times, and hostnames; sensitive metadata. |
+| `probes.json` | Scoped `{at, hasOtp}` entries keyed by `vaultId:itemId`; no field references or secret values. |
+| `cache.gen` | Generation counter and opaque scope digest. |
+| `auth.ctx` | Private verified identity/vault binding for pinned checks and brief authorization reuse. |
+| `cache.lock` | Coordinates reads, writes, and invalidation. |
+| `sweep.lock` | Prevents overlapping sweeps. |
+| `sweep.*` | Temporary minimized sweep requests/results. |
+| `clipboard-*` | Private clipboard staging directories, removed on normal teardown. |
+
+Runtime state normally disappears when the login runtime directory is removed,
+including on reboot. It is not persistent cross-login storage.
+
+## Breaking changes and migration
+
+This fork's hardening changes are **not backward-compatible with the original
+bridge interface**:
+
+| Change | Migration |
+|---|---|
+| Plugin ID changes to `io.github.hferreira23.1passchy`. | Install the fork under its new ID; reapply settings, bar placement, and keybindings. Old-ID settings and caches are not imported. |
+| `update-check` / `update-apply` and the built-in update UI are removed. | Review and apply updates manually. `Ctrl+R` only refreshes item metadata. |
+| Index items expose `host`, not full `url`. | Adapt metadata consumers; use `url <itemId>` explicitly when a full destination is needed. |
+| Probe output no longer exposes field references; probe-map keys are vault-qualified. | Use `vaultId:itemId` keys and `hasOtp`; do not rely on cached field names/references. |
+| `copy` selects exact field IDs, not display labels. | Update custom callers to pass a canonical field ID and optional `--section`. Ambiguous or wrong-type fields are rejected. |
+| Persistent disk caches are replaced with scoped RAM-backed caches. | Provide a valid runtime directory and remove legacy files if desired; old cache data is not migrated. |
+| Python/Linux pidfds and sensitive clipboard support are required. | Install the added runtime dependencies before enabling the fork. |
+| URL opening requires confirmation and only accepts HTTP(S). | Use two deliberate `Ctrl+O` presses; non-web protocols are no longer supported. |
+
+Upstream and earlier versions of this fork used
+`io.github.rafaelsantana6.1passchy`. The renamed fork uses a new plugin directory,
+settings identity, IPC target, and runtime directory. Settings keys retain their
+names, but their saved values do not automatically move to the new ID.
+
+To switch, record your old settings and preserve any local source changes.
+Disable the old plugin in **Setup → Plugins**, then install this fork using the
+commands above and reapply your settings to **1Passchy (hferreira23 fork)**.
+Replace old-ID keybindings and bar entries with `io.github.hferreira23.1passchy`.
+
+Do not merely change the old checkout's Git origin or leave a renamed manifest
+inside the old-ID directory. The folder and manifest identity must match. The
+separate IDs allow both installations to exist, but keeping the old one disabled
+avoids duplicate widgets, shortcuts, and clipboard operations. Once the new
+installation is working and any local changes are backed up, the old-ID plugin
+can be removed through Omarchy.
+
+The new fork starts with fresh metadata. It neither imports nor deletes
+`$XDG_RUNTIME_DIR/omarchy-1passchy/`, the runtime directory used by earlier
+hardening builds; that old runtime state normally disappears with the login
+session.
+
+Legacy persistent metadata is not automatically deleted. After reviewing the
+paths, you can remove the upstream cache files:
+
+```bash
+rm -f -- "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-1passchy/index.json" \
+         "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-1passchy/probes.json" \
+         "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-1passchy/update.json"
+```
+
+Deletion does not erase backups or underlying storage blocks.
+
+## Bridge commands
+
+`op-bridge` is executable Bash; `security.py` is its companion, not a separate
+end-user application. Run it from the checkout or installed plugin directory.
+Global options must precede the command:
+
+```text
+./op-bridge [--account SELECTOR] [--vault VAULT_ID] [--section SECTION_ID]
+            [--expected-scope SCOPE] [--pinned-session] COMMAND ...
+```
+
+| Command | Output/purpose |
+|---|---|
+| `status` | CLI availability and `unlocked`, `locked`, `unverified`, or `missing-cli` state; verified scope when available. |
+| `index [ttlSeconds] [--refresh]` | Authenticated metadata and minimized probes; TTL defaults to 900 seconds. |
+| `probe ITEM_ID [--refresh]` | OTP presence, timestamp, item/vault identity, and scope. |
+| `sweep` | Discover unprobed/edited items from the index; JSON lines for progress, probes, and completion. |
+| `url ITEM_ID` | Validated full URL, ASCII scheme/authority preview (`host`), and scope; does not open it. |
+| `otp ITEM_ID` | Current code in JSON; **prints a live secret**. |
+| `otp-batch VAULT_ID:ITEM_ID ...` | Authorized requested codes as JSON lines, then a summary; **prints live secrets**. Bare item IDs are also accepted, optionally with `--vault`. |
+| `copy ITEM_ID password\|username\|otp [fieldId] [wipeSeconds]` | Copy a fresh value; returns success/error metadata, not the value. |
+| `copy-otp-stdin [wipeSeconds]` | Copy bounded `{code, expiresAtMs}` JSON from stdin with format/deadline validation, without an `op` call. |
+
+`--account` overrides `OP_ACCOUNT`; `--vault` narrows applicable item requests.
+Use canonical item/vault IDs, not titles. `--section` restricts structured copy
+selection. `--expected-scope` and `--pinned-session` support the panel's session
+checks; they are not credentials or a replacement for live authorization.
+
+**Standalone `copy` and `copy-otp-stdin` default to `wipeSeconds=0` (no expiry).**
+Pass a timeout explicitly. For automatic field selection with a timeout, preserve
+the empty field argument:
+
+```bash
+./op-bridge status
+./op-bridge index 900
+./op-bridge --vault VAULT_ID probe ITEM_ID
+./op-bridge --vault VAULT_ID copy ITEM_ID password "" 30
+./op-bridge --vault VAULT_ID --section SECTION_ID copy ITEM_ID password FIELD_ID 30
+```
+
+Normal replies are JSON; `sweep` and `otp-batch` use newline-delimited objects.
+Errors generally return `ok: false` with a machine-readable error code/message;
+`status` can return `ok: true` with a locked/unavailable state. Missing required
+runtime dependencies/storage may fail before command dispatch. Do not publish
+real metadata or OTP output in logs, screenshots, or bug reports.
 
 ## Releases
 
@@ -196,10 +350,12 @@ plain SemVer tag (for example `0.3.1`, without a `v` prefix).
 
 The simple release strategy updates `version.txt`, `manifest.json`'s top-level
 `version`, `.github/release-please-manifest.json`, and `CHANGELOG.md` together.
-The baseline is `0.3.0`; the first release scans commits after the original
-`247f756` import. Do not bump these files independently.
-The commit-lint workflow checks PR commits so release notes and
-version bumps can be derived consistently.
+The current released version is `0.3.1`; do not bump the version files
+independently. The configured bootstrap commit is the original `247f756` import,
+used before a release exists. The commit-lint workflow checks PR commits so
+release notes and version bumps can be derived consistently. This branch's
+breaking-change marker requests a major release under the current configuration;
+the release PR, not this merge, performs that version bump.
 
 Before enabling releases in a new repository:
 
@@ -235,81 +391,145 @@ package-managed dependencies are introduced later.
 
 ## Updating
 
-The plugin checks its git origin for new commits a few times a day (cached;
-`Ctrl+R` forces a check). When an update is pending, the bar icon grows a
-dot and the panel footer shows how many commits are waiting — click the
-footer line (or `Ctrl+Shift+R`) to apply it on the spot. Applying delegates
-to `omarchy plugin update --yes`,
-so the official updater still validates the result and rolls back a broken
-update; the shell then reloads the plugin by itself.
-
-Prefer reviewing the incoming diff first? The stock CLI flow shows it:
+The plugin does not fetch or apply its own updates. In a **clean installed
+checkout**, fetch and review an exact revision before loading it:
 
 ```bash
-omarchy plugin update io.github.rafaelsantana6.1passchy
+cd ~/.config/omarchy/plugins/io.github.hferreira23.1passchy
+git status --short
+git fetch origin main
+reviewed=$(git rev-parse FETCH_HEAD)
+git diff HEAD "$reviewed"
+# Only after reviewing the diff and confirming the checkout is clean:
+git merge --ff-only "$reviewed"
+omarchy plugin validate .
+omarchy restart shell
 ```
+
+Do not refetch between review and application. A diverged checkout requires
+manual reconciliation; do not reset away local work. Validation checks plugin
+structure, not whether new code is trustworthy. Restarting the shell affects all
+shell plugins; save other work as appropriate.
+
+## Troubleshooting
+
+- **Locked or unavailable:** unlock 1Password, check desktop CLI integration,
+  and run `op vault list` plus `./op-bridge status`. CLI or identity failures are
+  not necessarily a locked app.
+- **Identity unverified/multiple accounts:** choose an explicit account setting.
+  Desktop-app integration does not always provide a standalone `op whoami`
+  session; fallback identity must still resolve unambiguously.
+- **Runtime-directory error:** check `$XDG_RUNTIME_DIR` ownership, permissions,
+  and filesystem. Do not work around it with a disk-backed temporary directory.
+- **Copy fails:** check `wl-copy --help` for `--sensitive`, Wayland availability,
+  and whether the selected item has one unambiguous field of the required type.
+- **Missing OTP rows/codes:** wait for discovery, narrow the search, or use
+  `Ctrl+R`. Codes arrive asynchronously in batches of up to 24 OTP items.
+- **URL does not open:** use two intentional presses within four seconds on the
+  same selection; only credential-free HTTP(S) destinations are supported.
+- **Edits seem ignored:** an instantiated QML panel may retain old code.
+  Validate the installed checkout and use `omarchy restart shell` when safe.
+
+## Development
+
+### Repository layout
+
+| Path | Role |
+|---|---|
+| `Panel.qml` | Bar widget, popup, process orchestration, session state, and shortcuts. |
+| `Model.js` | Pure search, row, and display helpers imported by QML. |
+| `op-bridge` | Bash command interface for the panel and manual diagnostics. |
+| `security.py` | Linux runtime/cache, authorization, field/URL, OTP, and clipboard boundaries. |
+| `manifest.json` | Plugin identity, version, entry point, defaults, and settings schema. |
+| `tests/test_security.py` | Offline Python helper/bridge regression tests. |
+| `tests/panel.test.cjs` | Node tests for model and panel logic. |
+| `tests/bench_otp_copy.py` | Synthetic CLI-call/latency benchmark; not a live-vault benchmark. |
+| `.github/tests/test_release_config.py` | Offline release-version synchronization checks. |
+| `.github/workflows/validate.yml` | Plugin validation CI. |
+| `.github/workflows/sem-ver-release.yaml`, `.github/workflows/commit-lint.yaml` | Release Please and Conventional Commit automation. |
+| `.github/release-please-config.json`, `.github/release-please-manifest.json` | Release strategy, versioned files, and release state. |
+| `.github/dependabot.yml` | Daily GitHub Actions dependency update PRs. |
+| `version.txt`, `CHANGELOG.md` | Release-managed version and generated release notes. |
+| `preview.png`, `screenshots/` | Demo-vault interface images. |
+| `LICENSE` | MIT terms and original copyright. |
+
+From this branch's checkout:
+
+```bash
+python3 -m json.tool manifest.json > /dev/null
+bash -n op-bridge
+shellcheck -e SC2016 op-bridge
+python3 -B -m unittest discover -s tests -v
+python3 -B -m unittest discover -s .github/tests -v
+node --test tests/panel.test.cjs
+omarchy plugin validate .
+qmllint -I "$OMARCHY_PATH/shell" Panel.qml
+git diff --check
+```
+
+The Python/Node tests use synthetic data and mocked processes; they are not proof
+that every 1Password account plan or desktop session behaves identically.
+Node, ShellCheck, and Qt QML tooling are development dependencies, not runtime
+requirements. `qmllint` needs the Omarchy shell imports; diagnostics depend on the
+installed Qt/Omarchy versions.
+
+For the mocked CLI-call/latency comparison:
+
+```bash
+python3 -B tests/bench_otp_copy.py --delay 0.1 --runs 3
+```
+
+`--delay` defaults to three seconds per simulated copy fetch and `--runs` to
+three iterations. These timings model subprocess latency, not real vault or
+network performance.
+
+Validation CI checks manifest JSON/required fields/entry points, release-version
+synchronization, QML brace balance, Bash syntax, ShellCheck, and the Python/Node
+tests. It does not run `qmllint` or load a real panel. Separate workflows check
+Conventional Commits and maintain releases.
+
+The panel uses `qs.Ui` primitives and bar-provided theme colors. Keep model
+helpers pure and add regression coverage for changes to process replies, stale
+request handling, authorization, or clipboard ownership. Do not test with real
+secrets in fixtures. Source edits in this Git checkout do not deploy themselves
+to a separately installed copy.
+
+## Known limits
+
+- The panel supports the item's primary OTP, not a UI for choosing among multiple
+  OTP fields. Exact field/section selection is available to structured bridge
+  callers.
+- Countdown/window handling assumes 30-second TOTP periods. Other periods exist
+  and are not represented correctly.
+- Initial discovery depends on vault size and CLI latency. Sweeps use chunks of
+  25 with up to four workers, publish per batch, and can continue after panel
+  close. Interrupted or failed work can be retried; caches are not cross-login.
+- Discovery knows whether an OTP field exists, not whether every subsequent
+  request will succeed. Edits are rediscovered through index refreshes.
+- Authentication dialogs and CLI calls can take time. Lock/account changes are
+  observed asynchronously, not as immediate revocation of an in-flight call.
+- Clipboard expiry cannot erase copies retained by another application, and
+  RAM-only storage is not a defense against swap, dumps, or a compromised user.
 
 ## Uninstalling
 
 ```bash
-omarchy plugin remove io.github.rafaelsantana6.1passchy
-rm -rf ~/.local/state/omarchy-1passchy    # metadata caches (optional)
+omarchy plugin remove io.github.hferreira23.1passchy
 ```
 
-If you added the keybinding, remove it from `~/.config/hypr/bindings.conf`.
-Nothing else is left behind.
+Remove any keybinding you added. Runtime files normally disappear with the login
+runtime directory; legacy persistent cache files require the separate cleanup
+described above. Plugin removal is not secure erasure of existing clipboard
+copies, backups, or memory.
 
-## Troubleshooting
+## Credits and license
 
-- **"locked" in the header / copy fails** — the 1Password app is locked.
-  Unlock it (the first copy also triggers its unlock dialog) and retry.
-- **Panel says "No items indexed"** — check `op vault list` in a terminal.
-  If it errors, CLI integration is off in the 1Password app settings.
-- **A row is missing its TOTP zone** — the background sweep may still be
-  running (header shows progress), or the item gained its code after the last
-  sweep. `Ctrl+R` forces a full re-index and re-sweep.
-- **Debugging** — every `op-bridge` command works standalone and prints JSON:
+- **Original developer:** [Rafael Santana](https://github.com/rafaelsantana6).
+- **Original project:** [rafaelsantana6/1passchy](https://github.com/rafaelsantana6/1passchy).
+- **This fork:** [hferreira23/1passchy](https://github.com/hferreira23/1passchy).
 
-  ```bash
-  cd ~/.config/omarchy/plugins/io.github.rafaelsantana6.1passchy
-  ./op-bridge status                 # is op present and unlocked
-  ./op-bridge index                  # titles/urls, no secrets
-  ./op-bridge sweep                  # probe unprobed/stale items, streamed
-  ./op-bridge otp-batch <id> <id>…   # current codes in bulk, streamed
-  ```
+The fork's manifest lists `hferreira23` as its maintainer/author; this does not
+replace Rafael Santana's authorship of the original project.
 
-## Development
-
-```bash
-omarchy plugin validate .
-qmllint -I "$OMARCHY_PATH/shell" Panel.qml
-bash -n op-bridge
-```
-
-Saving a file under `~/.config/omarchy/plugins/` reloads the plugin, but an
-already-instantiated panel keeps running the old code — run
-`omarchy-restart-shell` after changing `Panel.qml`.
-
-`Model.js` is pure (no I/O, no state) and testable with plain `node`. The
-panel follows the first-party conventions: `PanelHero`, `PanelSectionHeader`,
-`PanelSeparator` from `qs.Ui`, and colors read off `bar.foreground` rather
-than `Color.popups.text` (themes are free to paint the latter an accent
-color).
-
-## Known limits
-
-- Only the primary one-time password per item is supported.
-- The countdown assumes a 30-second period. RFC 6238 allows others, but the
-  period is recorded only inside the otpauth URI — which lives in the field
-  value the helper deliberately never reads — and every issuer in practice
-  uses 30.
-- The first sweep of a large vault takes a couple of minutes (~2 min per
-  1000 items, bounded by the 1Password desktop app's per-call latency). It
-  runs in the background, survives the panel closing, persists per batch (an
-  interrupted sweep resumes where it stopped), and never runs in full again.
-- If the 1Password app is locked, the first copy triggers its unlock dialog.
-  The panel stays responsive while that happens.
-
-## License
-
-[MIT](LICENSE)
+Distributed under the [MIT License](LICENSE). The original
+**Copyright (c) 2026 Rafael Santana** notice and MIT terms are retained.
