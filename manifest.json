@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.rafaelsantana6.1passchy",
   "name": "1Passchy",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "Rafael Santana",
   "license": "MIT",
   "description": "Read-only 1Password access from the Omarchy bar: search items, copy password, username, or TOTP without the secret ever entering the shell process.",
