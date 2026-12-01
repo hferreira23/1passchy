@@ -19,7 +19,8 @@ The project remains **MIT licensed**, with the original copyright preserved.
 [Install](#install) · [Usage](#usage) · [Settings](#settings) ·
 [Security model](#security-model) · [Runtime state](#runtime-state) ·
 [Breaking changes and migration](#breaking-changes-and-migration) ·
-[Bridge commands](#bridge-commands) · [Updating](#updating) ·
+[Bridge commands](#bridge-commands) · [Releases](#releases) ·
+[Dependency updates](#dependency-updates) · [Updating](#updating) ·
 [Troubleshooting](#troubleshooting) · [Development](#development) ·
 [Known limits](#known-limits) · [Uninstalling](#uninstalling) ·
 [Credits and license](#credits-and-license)
@@ -226,10 +227,11 @@ Neither this fork nor manifest validation constitutes a formal security audit.
 ## Runtime state
 
 State lives in `$XDG_RUNTIME_DIR/io.github.hferreira23.1passchy/`, defaulting to
-`/run/user/<uid>/io.github.hferreira23.1passchy/` when the variable is unset. The runtime parent
-must be user-owned, private, and on `tmpfs` or `ramfs`; the plugin directory must
-also be private and not a symlink. Unsafe storage is refused, not redirected to
-disk or `/tmp`. Cache files are mode `0600`; directories are `0700`.
+`/run/user/<uid>/io.github.hferreira23.1passchy/` when the variable is unset.
+The runtime parent must be user-owned, private, and on `tmpfs` or `ramfs`; the
+plugin directory must also be private and not a symlink. Unsafe storage is
+refused, not redirected to disk or `/tmp`. Cache files are mode `0600`;
+directories are `0700`.
 
 | File/directory | Purpose |
 |---|---|
@@ -340,6 +342,53 @@ Errors generally return `ok: false` with a machine-readable error code/message;
 runtime dependencies/storage may fail before command dispatch. Do not publish
 real metadata or OTP output in logs, screenshots, or bug reports.
 
+## Releases
+
+Release Please uses the release GitHub App to open a release PR after Conventional
+Commits land on `main`. Merging that PR publishes the GitHub release and a
+plain SemVer tag (for example `0.3.1`, without a `v` prefix).
+
+The simple release strategy updates `version.txt`, `manifest.json`'s top-level
+`version`, `.github/release-please-manifest.json`, and `CHANGELOG.md` together.
+The current released version is `0.3.1`; do not bump the version files
+independently. The configured bootstrap commit is the original `247f756` import,
+used before a release exists. The commit-lint workflow checks PR commits so
+release notes and version bumps can be derived consistently. This branch's
+breaking-change marker requests a major release under the current configuration;
+the release PR, not this merge, performs that version bump.
+
+Before enabling releases in a new repository:
+
+1. Install the existing release GitHub App with access to this repository.
+2. Grant it **Contents**, **Issues**, and **Pull requests** read/write access.
+3. Configure the repository Actions secrets `APP_ID` and `APP_PRIVATE_KEY`
+   for that App. Store the key in GitHub Secrets, never in the checkout.
+4. Merge the workflow into `main`. It runs on pushes to `main` and can also
+   be dispatched manually on `main`.
+
+The workflow requests a short-lived App token scoped to the current repository,
+so bot-authored release PRs can run normal validation. `GITHUB_TOKEN` remains
+read-only, and concurrent release runs are serialized. This automation publishes
+releases; it does not install or update a running Omarchy plugin.
+
+Validate version synchronization locally with:
+
+```bash
+python3 -B -m unittest discover -s .github/tests -v
+```
+
+## Dependency updates
+
+Dependabot checks GitHub Actions dependencies daily and opens update PRs.
+Its commit messages use `chore(deps): ...` so they pass commitlint and appear
+in the release changelog. Updates require review and merge; automatic merging
+is not enabled.
+
+There are no application dependency manifests in this repository. Runtime tools
+such as `op`, `wl-clipboard`, and `jq` are system packages managed by Omarchy/pacman,
+not Dependabot. Add the appropriate ecosystem to `.github/dependabot.yml` if
+package-managed dependencies are introduced later.
+
 ## Updating
 
 The plugin does not fetch or apply its own updates. In a **clean installed
@@ -395,7 +444,12 @@ shell plugins; save other work as appropriate.
 | `tests/test_security.py` | Offline Python helper/bridge regression tests. |
 | `tests/panel.test.cjs` | Node tests for model and panel logic. |
 | `tests/bench_otp_copy.py` | Synthetic CLI-call/latency benchmark; not a live-vault benchmark. |
+| `.github/tests/test_release_config.py` | Offline release-version synchronization checks. |
 | `.github/workflows/validate.yml` | Plugin validation CI. |
+| `.github/workflows/sem-ver-release.yaml`, `.github/workflows/commit-lint.yaml` | Release Please and Conventional Commit automation. |
+| `.github/release-please-config.json`, `.github/release-please-manifest.json` | Release strategy, versioned files, and release state. |
+| `.github/dependabot.yml` | Daily GitHub Actions dependency update PRs. |
+| `version.txt`, `CHANGELOG.md` | Release-managed version and generated release notes. |
 | `preview.png`, `screenshots/` | Demo-vault interface images. |
 | `LICENSE` | MIT terms and original copyright. |
 
@@ -406,6 +460,7 @@ python3 -m json.tool manifest.json > /dev/null
 bash -n op-bridge
 shellcheck -e SC2016 op-bridge
 python3 -B -m unittest discover -s tests -v
+python3 -B -m unittest discover -s .github/tests -v
 node --test tests/panel.test.cjs
 omarchy plugin validate .
 qmllint -I "$OMARCHY_PATH/shell" Panel.qml
@@ -428,9 +483,10 @@ python3 -B tests/bench_otp_copy.py --delay 0.1 --runs 3
 three iterations. These timings model subprocess latency, not real vault or
 network performance.
 
-This branch's CI checks manifest JSON/required fields/entry points, QML brace
-balance, Bash syntax, ShellCheck, and the Python/Node tests. It does not run
-`qmllint` or load a real panel.
+Validation CI checks manifest JSON/required fields/entry points, release-version
+synchronization, QML brace balance, Bash syntax, ShellCheck, and the Python/Node
+tests. It does not run `qmllint` or load a real panel. Separate workflows check
+Conventional Commits and maintain releases.
 
 The panel uses `qs.Ui` primitives and bar-provided theme colors. Keep model
 helpers pure and add regression coverage for changes to process replies, stale

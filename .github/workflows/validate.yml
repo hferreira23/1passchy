@@ -14,6 +14,9 @@ jobs:
       - name: Validate manifest.json is well-formed JSON
         run: python3 -m json.tool manifest.json > /dev/null
 
+      - name: Validate release version configuration
+        run: python3 -m unittest discover -s .github/tests -v
+
       - name: Check manifest.json required fields
         run: |
           python3 - <<'EOF'

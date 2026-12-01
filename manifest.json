@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.hferreira23.1passchy",
   "name": "1Passchy (hferreira23 fork)",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "hferreira23",
   "license": "MIT",
   "description": "Read-only 1Password access with account- and vault-scoped RAM-only metadata caches, structured field selection, and expiring sensitive clipboard copies. Live TOTP codes are displayed in the shell.",
