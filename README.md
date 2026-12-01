@@ -190,16 +190,15 @@ State lives in `~/.local/state/omarchy-1passchy/` (`0700`):
 
 ## Releases
 
-Release automation follows the `hf-release-bot` setup in
-`hferreira23/ansible`: Release Please opens a release PR after Conventional
+Release Please uses the release GitHub App to open a release PR after Conventional
 Commits land on `main`. Merging that PR publishes the GitHub release and a
 plain SemVer tag (for example `0.3.1`, without a `v` prefix).
 
 The simple release strategy updates `version.txt`, `manifest.json`'s top-level
 `version`, `.github/release-please-manifest.json`, and `CHANGELOG.md` together.
 The baseline is `0.3.0`; the first release scans commits after the original
-`247f756` import. Do not copy Ansible's version number or bump these files
-independently. The commit-lint workflow checks PR commits so release notes and
+`247f756` import. Do not bump these files independently.
+The commit-lint workflow checks PR commits so release notes and
 version bumps can be derived consistently.
 
 Before enabling releases in a new repository:
