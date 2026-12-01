@@ -200,10 +200,33 @@ function parseJson(text, fallback) {
   }
 }
 
+var PRIMARY_COPY_KINDS = {
+  "SECURE_NOTE": "note",
+  "SSH_KEY": "ssh-public-key"
+}
+
+// Primary copy kind for left-click and Enter, based on 1Password category.
+function primaryCopyKind(record) {
+  return (record && PRIMARY_COPY_KINDS[String(record.cat || "").toUpperCase()]) || "password"
+}
+
+// Secondary copy kind for right-click / middle-click, based on 1Password category.
+function secondaryCopyKind(record) {
+  return record && String(record.cat || "").toUpperCase() === "SSH_KEY" ? "ssh-private-key" : "username"
+}
+
+var COPY_LABELS = {
+  "otp": "Código copiado",
+  "username": "Usuário copiado",
+  "note": "Nota copiada",
+  "ssh-public-key": "Chave pública copiada",
+  "ssh-private-key": "Chave privada copiada",
+  "password": "Senha copiada"
+}
+
 // Human line for the status row after a copy or a failure.
 function copyMessage(kind, wipeSeconds) {
-  var label = kind === "otp" ? "Código copiado"
-    : (kind === "username" ? "Usuário copiado" : "Senha copiada")
+  var label = COPY_LABELS[kind] !== undefined ? COPY_LABELS[kind] : "Senha copiada"
   if (wipeSeconds > 0) return label + " · limpa em " + wipeSeconds + "s"
   return label
 }

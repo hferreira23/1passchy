@@ -1075,6 +1075,118 @@ def _field_section_id(field):
     return None
 
 
+COPY_KINDS = ("password", "username", "otp", "note", "ssh-public-key", "ssh-private-key")
+
+_SSH_PUBLIC_KEY_TYPES = frozenset({
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ssh-dss",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-ed25519-cert-v01@openssh.com",
+    "ssh-rsa-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    "sk-ssh-ed25519-cert-v01@openssh.com",
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+})
+_SSH_PUBLIC_KEY_RE = re.compile(r"^([A-Za-z0-9@._-]+) +([A-Za-z0-9+/]+={0,2})(?: +(.*))?$")
+
+
+def _is_ssh_public_key_field(field):
+    return (
+        field.get("id") == "public_key"
+        and field.get("type") == "STRING"
+        and field.get("purpose") in (None, "")
+    )
+
+
+def _validate_ssh_public_key_value(value):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise BridgeError("wrong-field", "invalid SSH public key value")
+    if "-----BEGIN" in value or "PRIVATE KEY" in value:
+        raise BridgeError("wrong-field", "invalid SSH public key value")
+    match = _SSH_PUBLIC_KEY_RE.match(value)
+    if not match or match.group(1) not in _SSH_PUBLIC_KEY_TYPES:
+        raise BridgeError("wrong-field", "invalid SSH public key value")
+    if shutil.which("ssh-keygen") is None:
+        raise BridgeError("missing-dep", "missing dependency: ssh-keygen")
+    try:
+        proc = subprocess.run(
+            ["ssh-keygen", "-lf", "-"],
+            input=(value + "\n").encode("utf-8"),
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise BridgeError("wrong-field", "could not validate SSH public key")
+    if proc.returncode != 0 or len(proc.stdout.splitlines()) != 1:
+        raise BridgeError("wrong-field", "invalid SSH public key value")
+    return value.encode("utf-8")
+
+
+def _extract_ssh_private_key_value(field):
+    ssh_formats = field.get("ssh_formats")
+    if ssh_formats is not None:
+        if not isinstance(ssh_formats, dict):
+            raise BridgeError("wrong-field", "SSH private key formats field is invalid")
+        openssh = ssh_formats.get("openssh")
+        if openssh is not None:
+            if not isinstance(openssh, dict):
+                raise BridgeError("wrong-field", "SSH OpenSSH format entry is invalid")
+            if "value" in openssh:
+                openssh_val = openssh.get("value")
+                if not isinstance(openssh_val, str):
+                    raise BridgeError("wrong-field", "SSH OpenSSH private key value is invalid")
+                return openssh_val
+    return field.get("value")
+
+
+def _validate_explicit(chosen, predicate, error_msg, value_getter="value"):
+    if not predicate(chosen):
+        raise BridgeError("wrong-field", error_msg)
+    return value_getter(chosen) if callable(value_getter) else chosen.get(value_getter)
+
+
+_EXPLICIT_RULES = {
+    "password": (
+        lambda f: f.get("type") == "CONCEALED" and f.get("purpose") in (None, "", "PASSWORD"),
+        "selected field is not a valid password field",
+        "value",
+    ),
+    "username": (
+        lambda f: f.get("purpose") == "USERNAME" and f.get("type") in ("STRING", "EMAIL"),
+        "selected field is not a valid username field",
+        "value",
+    ),
+    "note": (
+        lambda f: f.get("purpose") == "NOTES" and f.get("type") == "STRING",
+        "selected field is not a valid note field",
+        "value",
+    ),
+    "ssh-public-key": (
+        _is_ssh_public_key_field,
+        "selected field is not a valid SSH public key field",
+        "value",
+    ),
+    "ssh-private-key": (
+        lambda f: f.get("type") == "SSHKEY",
+        "selected field is not a valid SSH private key field",
+        _extract_ssh_private_key_value,
+    ),
+    "otp": (
+        lambda f: f.get("type") == "OTP",
+        "selected field is not a valid one-time password field",
+        "totp",
+    ),
+}
+
+
 def _select_explicit_field(fields, kind, field_id, section_id):
     matches = [f for f in fields if isinstance(f, dict) and f.get("id") == field_id]
     if section_id is not None:
@@ -1083,18 +1195,8 @@ def _select_explicit_field(fields, kind, field_id, section_id):
         raise BridgeError("absent", f"no matching {kind} field on this item")
     if len(matches) > 1:
         raise BridgeError("ambiguous", f"multiple matching {kind} fields on this item")
-    chosen = matches[0]
-    if kind == "password":
-        if chosen.get("type") != "CONCEALED" or chosen.get("purpose") not in (None, "", "PASSWORD"):
-            raise BridgeError("wrong-field", "selected field is not a valid password field")
-        return chosen.get("value")
-    if kind == "username":
-        if chosen.get("purpose") != "USERNAME" or chosen.get("type") not in ("STRING", "EMAIL"):
-            raise BridgeError("wrong-field", "selected field is not a valid username field")
-        return chosen.get("value")
-    if chosen.get("type") != "OTP":
-        raise BridgeError("wrong-field", "selected field is not a valid one-time password field")
-    return chosen.get("totp")
+    predicate, error_msg, value_key = _EXPLICIT_RULES[kind]
+    return _validate_explicit(matches[0], predicate, error_msg, value_key)
 
 
 def _require_unique(candidates, absent_msg, ambiguous_msg):
@@ -1105,45 +1207,82 @@ def _require_unique(candidates, absent_msg, ambiguous_msg):
     return candidates[0]
 
 
+def _select_by_purpose(pool, purpose, allowed_types, label):
+    chosen = _require_unique(
+        [f for f in pool if f.get("purpose") == purpose],
+        f"no {label} field on this item",
+        f"multiple {label} fields on this item",
+    )
+    if chosen.get("type") not in allowed_types:
+        raise BridgeError("wrong-field", f"{label} field has unexpected type")
+    return chosen.get("value")
+
+
+def _select_by_type(pool, field_type, singular, plural, value_key="value"):
+    chosen = _require_unique(
+        [f for f in pool if f.get("type") == field_type],
+        f"no {singular} on this item",
+        f"multiple {plural} on this item",
+    )
+    return chosen.get(value_key)
+
+
+def _select_password_field(pool):
+    by_purpose = [f for f in pool if f.get("purpose") == "PASSWORD"]
+    if by_purpose:
+        chosen = _require_unique(by_purpose, "no password field on this item", "multiple password fields on this item")
+        if chosen.get("type") != "CONCEALED":
+            raise BridgeError("wrong-field", "password field is not concealed")
+        return chosen.get("value")
+    concealed = [
+        f for f in pool
+        if f.get("type") == "CONCEALED" and f.get("purpose") in (None, "", "PASSWORD")
+    ]
+    return _require_unique(concealed, "no password field on this item", "multiple concealed fields on this item").get("value")
+
+
+def _select_ssh_public_key_field(pool):
+    chosen = _require_unique(
+        [f for f in pool if f.get("id") == "public_key"],
+        "no SSH public key on this item",
+        "multiple SSH public keys on this item",
+    )
+    if not _is_ssh_public_key_field(chosen):
+        raise BridgeError("wrong-field", "SSH public key field has unexpected type")
+    return chosen.get("value")
+
+
+def _select_ssh_private_key_field(pool):
+    chosen = _require_unique(
+        [f for f in pool if f.get("type") == "SSHKEY"],
+        "no SSH private key on this item",
+        "multiple SSH private keys on this item",
+    )
+    return _extract_ssh_private_key_value(chosen)
+
+
+_SEMANTIC_SELECTORS = {
+    "password": _select_password_field,
+    "username": lambda pool: _select_by_purpose(pool, "USERNAME", ("STRING", "EMAIL"), "username"),
+    "note": lambda pool: _select_by_purpose(pool, "NOTES", ("STRING",), "note"),
+    "ssh-public-key": _select_ssh_public_key_field,
+    "ssh-private-key": _select_ssh_private_key_field,
+    "otp": lambda pool: _select_by_type(pool, "OTP", "one-time password", "one-time passwords", value_key="totp"),
+}
+
+
 def _select_semantic_field(fields, kind, section_id):
     pool = [f for f in fields if isinstance(f, dict)]
     if section_id is not None:
         pool = [f for f in pool if _field_section_id(f) == section_id]
-    if kind == "password":
-        by_purpose = [f for f in pool if f.get("purpose") == "PASSWORD"]
-        if by_purpose:
-            chosen = _require_unique(by_purpose, "no password field on this item", "multiple password fields on this item")
-            if chosen.get("type") != "CONCEALED":
-                raise BridgeError("wrong-field", "password field is not concealed")
-            return chosen.get("value")
-        concealed = [
-            f for f in pool
-            if f.get("type") == "CONCEALED" and f.get("purpose") in (None, "", "PASSWORD")
-        ]
-        chosen = _require_unique(concealed, "no password field on this item", "multiple concealed fields on this item")
-        return chosen.get("value")
-    if kind == "username":
-        chosen = _require_unique(
-            [f for f in pool if f.get("purpose") == "USERNAME"],
-            "no username field on this item",
-            "multiple username fields on this item",
-        )
-        if chosen.get("type") not in ("STRING", "EMAIL"):
-            raise BridgeError("wrong-field", "username field has unexpected type")
-        return chosen.get("value")
-    chosen = _require_unique(
-        [f for f in pool if f.get("type") == "OTP"],
-        "no one-time password on this item",
-        "multiple one-time passwords on this item",
-    )
-    return chosen.get("totp")
+    return _SEMANTIC_SELECTORS[kind](pool)
 
 
 def select_item_field(
     item, kind, field_id=None, section_id=None, expected_vault_id=None, expected_item_id=None
 ):
     """Select and verify a field from `op item get --format=json`, preserving exact bytes."""
-    if kind not in ("password", "username", "otp"):
+    if kind not in COPY_KINDS:
         raise BridgeError("usage", f"unknown kind: {kind}")
     if not isinstance(item, dict):
         raise BridgeError("parse", "could not parse item JSON")
@@ -1156,6 +1295,8 @@ def select_item_field(
         vault = item.get("vault")
         if not isinstance(vault, dict) or vault.get("id") != expected_vault_id:
             raise BridgeError("wrong-vault", "item does not belong to the expected vault")
+    if kind == "ssh-public-key" and item.get("category") != "SSH_KEY":
+        raise BridgeError("wrong-item", "SSH public key copy requires an SSH_KEY item")
     fields = item.get("fields")
     if not isinstance(fields, list):
         raise BridgeError("absent", f"no {kind} field on this item")
@@ -1168,6 +1309,8 @@ def select_item_field(
         if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
             raise BridgeError("wrong-field", "invalid one-time password value")
         return cleaned.encode("utf-8")
+    if kind == "ssh-public-key":
+        return _validate_ssh_public_key_value(value)
     return value.encode("utf-8")
 
 
@@ -1207,7 +1350,7 @@ def copy_from_op(item_id, kind, wipe, field_id=None, section_id=None, account=No
     """Fetch an item via op, verify exit/ID/vault/field semantics, then exec isolated clipboard helper."""
     if not _valid_item_id(item_id):
         raise BridgeError("usage", "invalid item id")
-    if kind not in ("password", "username", "otp"):
+    if kind not in COPY_KINDS:
         raise BridgeError("usage", f"unknown kind: {kind}")
     if not 0 <= wipe <= 600:
         raise BridgeError("usage", "clipboard timeout must be between 0 and 600 seconds")
@@ -1222,7 +1365,7 @@ def copy_from_op(item_id, kind, wipe, field_id=None, section_id=None, account=No
 
     use_direct_otp = kind == "otp" and not field_id and section_id is None
     cmd = ["op", "item", "get", item_id, "--otp", "--cache=false"] if use_direct_otp else ["op", "item", "get", item_id, "--format=json", "--cache=false"]
-    if not use_direct_otp and kind in ("password", "username"):
+    if not use_direct_otp and kind != "otp":
         cmd.append("--reveal")
     if account:
         cmd.append(f"--account={account}")

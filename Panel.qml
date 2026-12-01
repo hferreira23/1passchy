@@ -551,6 +551,18 @@ Panel {
     root.startFreshCopy(item, kind)
   }
 
+  function copyPrimary() {
+    var item = root.current
+    if (!item) return
+    root.copyField(Model.primaryCopyKind(item))
+  }
+
+  function copySecondary() {
+    var item = root.current
+    if (!item) return
+    root.copyField(Model.secondaryCopyKind(item))
+  }
+
   // Re-validate panel state, selection, account/scope, and current window right
   // before writing the displayed code to stdin. Closing stdin without writing
   // aborts cleanly with no clipboard mutation.
@@ -943,7 +955,7 @@ Panel {
       blocked: searchField.activeFocus
       onCloseRequested: root.close()
       onMoveRequested: function (dx, dy) { if (dy !== 0) root.moveCursor(dy) }
-      onActivateRequested: root.copyField("password")
+      onActivateRequested: root.copyPrimary()
       onTabRequested: function (direction) { root.switchPanel(direction) }
 
       // Anchored rather than a Column: the list has to absorb whatever height
@@ -1001,6 +1013,7 @@ Panel {
           }
           Keys.onPressed: function (event) {
             var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+            var shift = (event.modifiers & Qt.ShiftModifier) !== 0
 
             if (event.key === Qt.Key_Escape) {
               root.close(); event.accepted = true; return
@@ -1018,13 +1031,22 @@ Panel {
               root.moveCursor(-8); event.accepted = true; return
             }
             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-              root.copyField("password"); event.accepted = true; return
+              root.copyPrimary(); event.accepted = true; return
             }
             if (ctrl && event.key === Qt.Key_U) {
               root.copyField("username"); event.accepted = true; return
             }
             if (ctrl && event.key === Qt.Key_T) {
               root.copyField("otp"); event.accepted = true; return
+            }
+            if (ctrl && event.key === Qt.Key_N) {
+              root.copyField("note"); event.accepted = true; return
+            }
+            if (ctrl && shift && event.key === Qt.Key_K) {
+              root.copyField("ssh-private-key"); event.accepted = true; return
+            }
+            if (ctrl && event.key === Qt.Key_K) {
+              root.copyField("ssh-public-key"); event.accepted = true; return
             }
             if (ctrl && event.key === Qt.Key_F) {
               // Focus-the-search convention. The field already owns the
@@ -1166,16 +1188,16 @@ Panel {
               anchors.right: row.hasOtp ? otpDivider.left : parent.right
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              // Right button copies the username — reachable on a laptop
-              // touchpad, unlike middle-click (which still works as an alias
-              // for anyone used to it).
+              // Left button copies the primary value (password, note, or SSH
+              // public key); right/middle button copies username (or SSH
+              // private key on SSH key items).
               acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
               onContainsMouseChanged: if (containsMouse) root.selectedIndex = row.index
               onClicked: function (mouse) {
                 root.selectedIndex = row.index
                 if (mouse.button === Qt.RightButton || mouse.button === Qt.MiddleButton)
-                  root.copyField("username")
-                else root.copyField("password")
+                  root.copySecondary()
+                else root.copyPrimary()
               }
 
               Text {
@@ -1370,7 +1392,12 @@ Panel {
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
-          text: "↵ password   ^U user   ^T code   ^2 2FA   ^O open   ^R refresh"
+          text: {
+            var primary = Model.primaryCopyKind(root.current)
+            if (primary === "note") return "↵ note   ^N note   ^K pubkey   ^2 2FA   ^O open   ^R refresh"
+            if (primary === "ssh-public-key") return "↵ pubkey   ^K pub   ⇧^K priv   ^N note   ^2 2FA   ^R refresh"
+            return "↵ password   ^U user   ^T code   ^N note   ^K pubkey   ^2 2FA   ^O open"
+          }
         }
       }
     }

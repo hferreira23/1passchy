@@ -671,7 +671,7 @@ usage: op-bridge [--account <selector>] [--vault <vaultId>] [--section <sectionI
   url <itemId>                              validated HTTP(S) destination
   otp <itemId>                              the current code (a live secret)
   otp-batch <vaultId:itemId|itemId...>      current codes for many items (streams, live secrets)
-  copy <itemId> <password|username|otp> [fieldId] [wipeSeconds]
+  copy <itemId> <password|username|otp|note|ssh-public-key|ssh-private-key> [fieldId] [wipeSeconds]
   copy-otp-stdin [wipeSeconds]              copy validated displayed TOTP from stdin (no op call)
 
 status/index/probe/url/otp/copy print a single JSON object; sweep and otp-batch
