@@ -56,6 +56,7 @@ permission boundary enforced by 1Password.
 | `wl-clipboard` 2.3+ | Provides `wl-copy --sensitive` on Wayland. |
 | Python 3.9+ on Linux with pidfd support | Validates storage, authorization, fields, URLs, and clipboard ownership. |
 | `jq`, Bash, GNU coreutils, `flock` | Bridge JSON processing, timeouts, filesystem operations, and locking. |
+| `openssh` (`ssh-keygen`) | Validates OpenSSH public keys on stdin when copying SSH public keys. |
 | `xdg-open` | Opens a confirmed HTTP(S) URL. |
 | Private, user-owned RAM-backed runtime directory | Required for metadata caches and clipboard staging; no disk-backed fallback. |
 
@@ -63,7 +64,7 @@ On Omarchy/Arch, install missing runtime packages through your usual package
 manager. The main package names are:
 
 ```bash
-sudo pacman -S 1password 1password-cli wl-clipboard jq python xdg-utils
+sudo pacman -S 1password 1password-cli wl-clipboard jq python openssh xdg-utils
 ```
 
 In the 1Password desktop app, enable **Settings → Developer → Integrate with
@@ -118,19 +119,27 @@ Click the bar's key icon or use your binding, then type to search.
 | Key | Action |
 |---|---|
 | `↑` / `↓`, `PgUp` / `PgDn` | Move selection. |
-| `Enter` | Copy the selected password. |
+| `Enter` | Copy the primary value (note for Secure Notes, public key for SSH Keys, password otherwise). |
 | `Ctrl+U` | Copy the username. |
 | `Ctrl+T` | Copy a one-time code. |
+| `Ctrl+N` | Copy the note (`notesPlain`). |
+| `Ctrl+K` | Copy the SSH public key. |
+| `Ctrl+Shift+K` | Copy the SSH private key. |
 | `Ctrl+F` | Focus search and select its current text. |
-| `Ctrl+2` | Toggle the OTP-only filter. |
+| `Ctrl+2` | Toggle the OTP-only filter (turn it off to show Secure Notes, SSH Keys, and other items without 2FA). |
 | `Ctrl+O` | Fetch/preview a URL; press again intentionally within four seconds to open. |
 | `Ctrl+R` | Rebuild the index and refresh OTP discovery. |
 | `Esc` | Close the panel. |
 
-Click a row to copy its password; right-click or middle-click it for its username.
-Click the row's OTP zone to copy the code. Right-clicking the bar icon rebuilds
-the index. Copy operations can fail when the corresponding field is absent,
-empty, ambiguous, or has an unexpected type.
+Because the panel starts in the 2FA-only view by default (`onlyOtp` is enabled),
+press `Ctrl+2` (or toggle the panel's filter switch) to find Secure Notes and
+SSH Keys that do not have a one-time code.
+
+Click a row to copy its primary value (note for Secure Notes, public key for SSH
+Keys, password otherwise); right-click or middle-click it for its username (or
+private key on SSH Key items). Click the row's OTP zone to copy the code.
+Right-clicking the bar icon rebuilds the index. Copy operations can fail when
+the corresponding field is absent, empty, ambiguous, or has an unexpected type.
 
 Codes are requested in batches of at most 24 matching OTP items. Rows may have an
 OTP indicator before a code is available; copying then falls back to a fresh CLI
@@ -170,6 +179,12 @@ retroactively; stale panel replies and cache publications are rejected.
   fields by structured type/purpose or exact field ID and optional section ID.
   Structured responses are checked against the requested item and supplied vault.
   Default OTP copies instead use `op item get --otp`.
+- SSH public-key copies require a freshly fetched `SSH_KEY` item with the canonical
+  `public_key` `STRING` field and validate the single-line key via `ssh-keygen -lf -`
+  on stdin (preserving original key bytes and comments). SSH private-key copies
+  prefer `ssh_formats.openssh.value` when provided by `op`, and fall back to the
+  field's top-level `value` when the CLI response omits nested `ssh_formats`
+  (which may be OpenSSH or PKCS#8 PEM rather than OpenSSH).
 - Passwords and usernames retain their exact bytes, including trailing whitespace.
   Only the selected bytes are piped to a freshly executed clipboard helper, so
   its detached worker does not inherit the full revealed item response.
@@ -316,7 +331,7 @@ Global options must precede the command:
 | `url ITEM_ID` | Validated full URL, ASCII scheme/authority preview (`host`), and scope; does not open it. |
 | `otp ITEM_ID` | Current code in JSON; **prints a live secret**. |
 | `otp-batch VAULT_ID:ITEM_ID ...` | Authorized requested codes as JSON lines, then a summary; **prints live secrets**. Bare item IDs are also accepted, optionally with `--vault`. |
-| `copy ITEM_ID password\|username\|otp [fieldId] [wipeSeconds]` | Copy a fresh value; returns success/error metadata, not the value. |
+| `copy ITEM_ID password\|username\|otp\|note\|ssh-public-key\|ssh-private-key [fieldId] [wipeSeconds]` | Copy a fresh value; returns success/error metadata, not the value. |
 | `copy-otp-stdin [wipeSeconds]` | Copy bounded `{code, expiresAtMs}` JSON from stdin with format/deadline validation, without an `op` call. |
 
 `--account` overrides `OP_ACCOUNT`; `--vault` narrows applicable item requests.

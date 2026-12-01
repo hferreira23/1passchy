@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import io
 import json
@@ -1305,6 +1306,292 @@ signal.pause()
                             except ProcessLookupError:
                                 pass
                             os.waitpid(pid, 0)
+
+
+def _synthetic_ssh_public_key(key_type, *parts, comment=None, trailing=b""):
+    """Build an OpenSSH wire-format public key using synthetic public-only test bytes."""
+    wire = bytearray()
+    for chunk in (key_type.encode("ascii"), *parts):
+        wire.extend(len(chunk).to_bytes(4, "big"))
+        wire.extend(chunk)
+    wire.extend(trailing)
+    encoded = base64.b64encode(bytes(wire)).decode("ascii")
+    return f"{key_type} {encoded}" if comment is None else f"{key_type} {encoded} {comment}"
+
+
+# Standard SEC 2 NIST P-256 base point G (public curve constant, not a secret key).
+_SYNTH_P256_G = bytes.fromhex(
+    "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+)
+
+
+class NoteAndSshFieldTests(unittest.TestCase):
+    SYNTH_ED25519_PUB = _synthetic_ssh_public_key("ssh-ed25519", b"\x11" * 32, comment="user@host")
+    SYNTH_RSA_PUB = _synthetic_ssh_public_key(
+        "ssh-rsa", b"\x01\x00\x01", b"\x00\x80" + b"\x22" * 127, comment="rsa test key  "
+    )
+    SYNTH_ECDSA_PUB = _synthetic_ssh_public_key("ecdsa-sha2-nistp256", b"nistp256", _SYNTH_P256_G)
+    SYNTH_SK_PUB = _synthetic_ssh_public_key("sk-ssh-ed25519@openssh.com", b"\x44" * 32, b"ssh:", comment="sk-key")
+    SYNTH_PKCS8_PRIV = "-----BEGIN PRIVATE KEY-----\nSYNTHETIC-PKCS8-TEST-KEY\n-----END PRIVATE KEY-----"
+    SYNTH_OPENSSH_PRIV = "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC-OPENSSH-TEST-KEY\n-----END OPENSSH PRIVATE KEY-----\n"
+
+    SSH_ITEM = {
+        "id": "ssh1",
+        "category": "SSH_KEY",
+        "vault": {"id": "v1"},
+        "fields": [
+            {
+                "id": "private_key",
+                "type": "SSHKEY",
+                "label": "private key",
+                "value": SYNTH_PKCS8_PRIV,
+                "ssh_formats": {
+                    "openssh": {
+                        "value": SYNTH_OPENSSH_PRIV,
+                        "reference": "op://Private/ssh1/private key?ssh-format=openssh",
+                    }
+                },
+            },
+            {"id": "public_key", "type": "STRING", "label": "public key", "value": SYNTH_ED25519_PUB},
+            {"id": "fingerprint", "type": "STRING", "label": "fingerprint", "value": "SHA256:abcdef"},
+            {"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": "ssh note"},
+        ],
+    }
+
+    def test_select_note_and_ssh_key_fields(self):
+        note_item = {
+            "id": "note1",
+            "category": "SECURE_NOTE",
+            "vault": {"id": "v1"},
+            "fields": [{"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "value": "line 1\nline 2  "}],
+        }
+        self.assertEqual(
+            security.select_item_field(note_item, "note", expected_vault_id="v1", expected_item_id="note1"),
+            b"line 1\nline 2  ",
+        )
+        self.assertEqual(security.select_item_field(note_item, "note", field_id="notesPlain"), b"line 1\nline 2  ")
+
+        # Ordinary OpenSSH public keys (with/without comments, preserving exact bytes/comments).
+        for pub in (self.SYNTH_ED25519_PUB, self.SYNTH_RSA_PUB, self.SYNTH_ECDSA_PUB, self.SYNTH_SK_PUB):
+            item = {
+                "id": "ssh1",
+                "category": "SSH_KEY",
+                "vault": {"id": "v1"},
+                "fields": [{"id": "public_key", "type": "STRING", "value": pub}],
+            }
+            with self.subTest(pub=pub[:24]):
+                self.assertEqual(
+                    security.select_item_field(item, "ssh-public-key", expected_vault_id="v1", expected_item_id="ssh1"),
+                    pub.encode("utf-8"),
+                )
+                self.assertEqual(
+                    security.select_item_field(item, "ssh-public-key", field_id="public_key"),
+                    pub.encode("utf-8"),
+                )
+
+        # Prefer ssh_formats.openssh.value over top-level PKCS#8 in both semantic and explicit paths.
+        self.assertEqual(
+            security.select_item_field(self.SSH_ITEM, "ssh-private-key", expected_vault_id="v1", expected_item_id="ssh1"),
+            self.SYNTH_OPENSSH_PRIV.encode("utf-8"),
+        )
+        self.assertEqual(
+            security.select_item_field(self.SSH_ITEM, "ssh-private-key", field_id="private_key"),
+            self.SYNTH_OPENSSH_PRIV.encode("utf-8"),
+        )
+        self.assertEqual(security.select_item_field(self.SSH_ITEM, "note"), b"ssh note")
+
+        # Compatibility when CLI response has no nested ssh_formats export.
+        direct_openssh = {
+            "id": "ssh2",
+            "category": "SSH_KEY",
+            "vault": {"id": "v1"},
+            "fields": [{"id": "private_key", "type": "SSHKEY", "value": self.SYNTH_OPENSSH_PRIV}],
+        }
+        self.assertEqual(security.select_item_field(direct_openssh, "ssh-private-key"), self.SYNTH_OPENSSH_PRIV.encode("utf-8"))
+        self.assertEqual(
+            security.select_item_field(direct_openssh, "ssh-private-key", field_id="private_key"),
+            self.SYNTH_OPENSSH_PRIV.encode("utf-8"),
+        )
+        direct_pkcs8 = {
+            "id": "ssh3",
+            "category": "SSH_KEY",
+            "vault": {"id": "v1"},
+            "fields": [{"id": "private_key", "type": "SSHKEY", "value": self.SYNTH_PKCS8_PRIV}],
+        }
+        self.assertEqual(security.select_item_field(direct_pkcs8, "ssh-private-key"), self.SYNTH_PKCS8_PRIV.encode("utf-8"))
+        self.assertEqual(
+            security.select_item_field(direct_pkcs8, "ssh-private-key", field_id="private_key"),
+            self.SYNTH_PKCS8_PRIV.encode("utf-8"),
+        )
+
+    def test_reject_invalid_note_and_ssh_key_fields(self):
+        note_only = {
+            "id": "n1",
+            "category": "SECURE_NOTE",
+            "fields": [{"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "value": "ok"}],
+        }
+        login_with_pub = {
+            "id": "l1",
+            "category": "LOGIN",
+            "fields": [{"id": "public_key", "type": "STRING", "value": self.SYNTH_ED25519_PUB}],
+        }
+        no_cat_with_pub = {
+            "id": "l2",
+            "fields": [{"id": "public_key", "type": "STRING", "value": self.SYNTH_ED25519_PUB}],
+        }
+        ssh_label_only = {
+            "id": "s_lbl",
+            "category": "SSH_KEY",
+            "fields": [{"id": "custom_pub", "type": "STRING", "label": "Public Key", "value": self.SYNTH_ED25519_PUB}],
+        }
+        ssh_no_pub = {
+            "id": "s_empty",
+            "category": "SSH_KEY",
+            "fields": [{"id": "fingerprint", "type": "STRING", "value": "SHA256:abcdef"}],
+        }
+        ssh_wrong_pub_type = {
+            "id": "s_type",
+            "category": "SSH_KEY",
+            "fields": [{"id": "public_key", "type": "CONCEALED", "value": self.SYNTH_ED25519_PUB}],
+        }
+        ssh_dup_pub = {
+            "id": "s_dup_pub",
+            "category": "SSH_KEY",
+            "fields": [
+                {"id": "public_key", "type": "STRING", "value": self.SYNTH_ED25519_PUB},
+                {"id": "public_key", "type": "STRING", "value": self.SYNTH_RSA_PUB},
+            ],
+        }
+        bad_note = {"id": "n2", "fields": [{"id": "notesPlain", "type": "CONCEALED", "purpose": "NOTES", "value": "x"}]}
+        dup_priv = {"id": "s1", "fields": [{"id": "k1", "type": "SSHKEY", "value": "a"}, {"id": "k2", "type": "SSHKEY", "value": "b"}]}
+        bad_formats_type = {
+            "id": "s_fmt1",
+            "category": "SSH_KEY",
+            "fields": [{"id": "private_key", "type": "SSHKEY", "value": self.SYNTH_PKCS8_PRIV, "ssh_formats": "bad"}],
+        }
+        bad_openssh_val = {
+            "id": "s_fmt2",
+            "category": "SSH_KEY",
+            "fields": [{"id": "private_key", "type": "SSHKEY", "value": self.SYNTH_PKCS8_PRIV, "ssh_formats": {"openssh": {"value": 123}}}],
+        }
+        empty_openssh_val = {
+            "id": "s_fmt3",
+            "category": "SSH_KEY",
+            "fields": [{"id": "private_key", "type": "SSHKEY", "value": self.SYNTH_PKCS8_PRIV, "ssh_formats": {"openssh": {"value": ""}}}],
+        }
+        cases = [
+            (self.SSH_ITEM, "ssh-public-key", "fingerprint", "wrong-field"),
+            (self.SSH_ITEM, "ssh-private-key", "public_key", "wrong-field"),
+            (self.SSH_ITEM, "note", "public_key", "wrong-field"),
+            (note_only, "ssh-public-key", None, "wrong-item"),
+            (login_with_pub, "ssh-public-key", None, "wrong-item"),
+            (login_with_pub, "ssh-public-key", "public_key", "wrong-item"),
+            (no_cat_with_pub, "ssh-public-key", None, "wrong-item"),
+            (no_cat_with_pub, "ssh-public-key", "public_key", "wrong-item"),
+            (ssh_label_only, "ssh-public-key", None, "absent"),
+            (ssh_label_only, "ssh-public-key", "custom_pub", "wrong-field"),
+            (ssh_no_pub, "ssh-public-key", None, "absent"),
+            (ssh_wrong_pub_type, "ssh-public-key", None, "wrong-field"),
+            (ssh_wrong_pub_type, "ssh-public-key", "public_key", "wrong-field"),
+            (ssh_dup_pub, "ssh-public-key", None, "ambiguous"),
+            (note_only, "ssh-private-key", None, "absent"),
+            (bad_note, "note", None, "wrong-field"),
+            (dup_priv, "ssh-private-key", None, "ambiguous"),
+            (bad_formats_type, "ssh-private-key", None, "wrong-field"),
+            (bad_formats_type, "ssh-private-key", "private_key", "wrong-field"),
+            (bad_openssh_val, "ssh-private-key", None, "wrong-field"),
+            (empty_openssh_val, "ssh-private-key", None, "empty"),
+            (empty_openssh_val, "ssh-private-key", "private_key", "empty"),
+        ]
+        for item, kind, field_id, expected_code in cases:
+            with self.subTest(item_id=item["id"], kind=kind, field_id=field_id, expected_code=expected_code):
+                with self.assertRaises(security.BridgeError) as ctx:
+                    security.select_item_field(item, kind, field_id=field_id)
+                self.assertEqual(ctx.exception.code, expected_code)
+
+        # Reject malformed, truncated, trailing-garbage, private, multiline, and mismatched-type public_key values.
+        mismatched_blob = self.SYNTH_ED25519_PUB.split(" ")[1]
+        unknown_type_key = _synthetic_ssh_public_key("ssh-unknown", b"\x55" * 16)
+        malformed_values = [
+            ("private-pem", self.SYNTH_OPENSSH_PRIV),
+            ("pkcs8-pem", self.SYNTH_PKCS8_PRIV),
+            ("private-in-comment", f"{self.SYNTH_ED25519_PUB} -----BEGIN PRIVATE KEY-----"),
+            ("multiline-extra", f"{self.SYNTH_ED25519_PUB}\nextra-line"),
+            ("trailing-newline", f"{self.SYNTH_ED25519_PUB}\n"),
+            ("crlf", f"{self.SYNTH_ED25519_PUB}\r\n"),
+            ("leading-space", f" {self.SYNTH_ED25519_PUB}"),
+            ("authorized-keys-option", f'command="/bin/sh" {self.SYNTH_ED25519_PUB}'),
+            ("not-base64", "ssh-ed25519 not!valid!base64 user@host"),
+            ("short-payload", "ssh-ed25519 AAAA user@host"),
+            ("ed25519-one-byte", _synthetic_ssh_public_key("ssh-ed25519", b"\x11", comment="user@host")),
+            ("ed25519-trailing-garbage", _synthetic_ssh_public_key("ssh-ed25519", b"\x11" * 32, comment="user@host", trailing=b"GARBAGE")),
+            ("rsa-exponent-only", _synthetic_ssh_public_key("ssh-rsa", b"\x01\x00\x01", comment="user@host")),
+            ("rsa-trailing-garbage", _synthetic_ssh_public_key("ssh-rsa", b"\x01\x00\x01", b"\x00\x80" + b"\x22" * 127, trailing=b"GARBAGE")),
+            ("ecdsa-off-curve", _synthetic_ssh_public_key("ecdsa-sha2-nistp256", b"nistp256", b"\x04" + b"\x33" * 64)),
+            ("wire-type-mismatch", f"ssh-rsa {mismatched_blob} user@host"),
+            ("unknown-key-type", unknown_type_key),
+            ("plain-text", "not an ssh key at all"),
+        ]
+        for label, bad_val in malformed_values:
+            item = {
+                "id": "ssh_bad",
+                "category": "SSH_KEY",
+                "vault": {"id": "v1"},
+                "fields": [{"id": "public_key", "type": "STRING", "value": bad_val}],
+            }
+            for field_id in (None, "public_key"):
+                with self.subTest(case=label, field_id=field_id):
+                    with self.assertRaises(security.BridgeError) as ctx:
+                        security.select_item_field(item, "ssh-public-key", field_id=field_id)
+                    self.assertEqual(ctx.exception.code, "wrong-field")
+
+        with patch.object(security.shutil, "which", return_value=None):
+            with self.assertRaises(security.BridgeError) as ctx:
+                security.select_item_field(self.SSH_ITEM, "ssh-public-key")
+            self.assertEqual(ctx.exception.code, "missing-dep")
+
+    def test_copy_from_op_note_and_ssh_key_reveal_and_isolate_bytes(self):
+        payload = json.dumps({
+            "id": "ssh1",
+            "category": "SSH_KEY",
+            "vault": {"id": "v1"},
+            "fields": [
+                {
+                    "id": "private_key",
+                    "type": "SSHKEY",
+                    "label": "private key",
+                    "value": self.SYNTH_PKCS8_PRIV,
+                    "ssh_formats": {"openssh": {"value": self.SYNTH_OPENSSH_PRIV}},
+                },
+                {"id": "public_key", "type": "STRING", "label": "public key", "value": self.SYNTH_ED25519_PUB},
+                {"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "value": "NOTE-CONTENT"},
+            ],
+        }).encode("utf-8")
+        for kind, expected_bytes, forbidden in (
+            ("ssh-public-key", self.SYNTH_ED25519_PUB.encode("utf-8"), "SYNTHETIC-OPENSSH-TEST-KEY"),
+            ("ssh-private-key", self.SYNTH_OPENSSH_PRIV.encode("utf-8"), "SYNTHETIC-PKCS8-TEST-KEY"),
+            ("note", b"NOTE-CONTENT", "SYNTHETIC-OPENSSH-TEST-KEY"),
+        ):
+            with self.subTest(kind=kind):
+                calls = []
+                outputs = {"op": payload, "ssh-keygen": b"256 SHA256:synthetic user@host (ED25519)\n"}
+
+                def fake_run(cmd, **kwargs):
+                    calls.append((cmd, kwargs))
+                    return subprocess.CompletedProcess(cmd, 0, stdout=outputs.get(cmd[0], b""), stderr=b"")
+
+                with patch.object(security.shutil, "which", return_value="/usr/bin/fake"), \
+                        patch.object(security.subprocess, "run", side_effect=fake_run):
+                    res = security.copy_from_op("ssh1", kind, 30, vault="v1")
+
+                self.assertEqual(res, {"ok": True, "kind": kind, "wipe": 30})
+                self.assertIn("--reveal", calls[0][0])
+                if kind == "ssh-public-key":
+                    self.assertEqual(calls[1][0], ["ssh-keygen", "-lf", "-"])
+                    self.assertEqual(calls[1][1]["input"], expected_bytes + b"\n")
+                self.assertEqual(calls[-1][1]["input"], expected_bytes)
+                self.assertNotIn(forbidden, repr(calls[-1]))
 
 
 if __name__ == "__main__":

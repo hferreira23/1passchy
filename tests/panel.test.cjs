@@ -71,6 +71,7 @@ function panel(overrides = {}) {
     "setStatus", "syncCodes", "applyBatchLine", "applyCode", "loadIndex",
     "probeCurrent", "mergeProbe", "applyProbe", "applySweepLine", "flushProbes",
     "applyIndex", "fastOtpCandidate", "startFreshCopy", "copyField",
+    "copyPrimary", "copySecondary",
     "writeCopyStdin", "applyCopy", "openUrl", "applyUrl", "applyAuth"
   ]) {
     const start = source.indexOf(`function ${name}(`)
@@ -604,4 +605,52 @@ test("untrusted text sinks explicitly use PlainText and Ctrl+O checks auto-repea
   assert.match(source, /onStarted:\s*root\.writeCopyStdin\(\)/)
   assert.doesNotMatch(source, /update-apply|update-check|applyUpdate/)
   assert.doesNotMatch(source, /passwordRef|usernameRef/)
+})
+
+test("primary and secondary copy dispatch by category for notes, SSH keys, and logins", () => {
+  assert.equal(Model.primaryCopyKind({ cat: "SECURE_NOTE" }), "note")
+  assert.equal(Model.primaryCopyKind({ cat: "secure_note" }), "note")
+  assert.equal(Model.primaryCopyKind({ cat: "SSH_KEY" }), "ssh-public-key")
+  assert.equal(Model.primaryCopyKind({ cat: "LOGIN" }), "password")
+  assert.equal(Model.primaryCopyKind(null), "password")
+
+  assert.equal(Model.secondaryCopyKind({ cat: "SSH_KEY" }), "ssh-private-key")
+  assert.equal(Model.secondaryCopyKind({ cat: "SECURE_NOTE" }), "username")
+  assert.equal(Model.secondaryCopyKind({ cat: "LOGIN" }), "username")
+
+  assert.equal(Model.copyMessage("note", 30), "Nota copiada · limpa em 30s")
+  assert.equal(Model.copyMessage("ssh-public-key", 30), "Chave pública copiada · limpa em 30s")
+  assert.equal(Model.copyMessage("ssh-private-key", 0), "Chave privada copiada")
+
+  for (const [cat, expectedPrimary, expectedSecondary] of [
+    ["SECURE_NOTE", "note", "username"],
+    ["SSH_KEY", "ssh-public-key", "ssh-private-key"],
+    ["LOGIN", "password", "username"]
+  ]) {
+    const p1 = panel({ current: { id: "item1", vaultId: "v1", cat } })
+    p1.root.copyPrimary()
+    assert.equal(p1.context.copyProc.running, true)
+    assert.equal(p1.context.copyProc.kind, expectedPrimary)
+    assert.deepEqual(
+      Array.from(p1.context.copyProc.command),
+      ["/plugin/op-bridge", "--account", "USER1", "--vault", "v1", "copy", "item1", expectedPrimary, "", "30"]
+    )
+
+    const p2 = panel({ current: { id: "item1", vaultId: "v1", cat } })
+    p2.root.copySecondary()
+    assert.equal(p2.context.copyProc.running, true)
+    assert.equal(p2.context.copyProc.kind, expectedSecondary)
+    assert.deepEqual(
+      Array.from(p2.context.copyProc.command),
+      ["/plugin/op-bridge", "--account", "USER1", "--vault", "v1", "copy", "item1", expectedSecondary, "", "30"]
+    )
+  }
+
+  // Verify QML click and keyboard bindings for smart Enter, Ctrl+N, Ctrl+K, and Ctrl+Shift+K.
+  assert.match(source, /onActivateRequested:\s*root\.copyPrimary\(\)/)
+  assert.match(source, /Qt\.Key_Return \|\| event\.key === Qt\.Key_Enter[\s\S]{0,60}root\.copyPrimary\(\)/)
+  assert.match(source, /ctrl && event\.key === Qt\.Key_N[\s\S]{0,60}root\.copyField\("note"\)/)
+  assert.match(source, /ctrl && shift && event\.key === Qt\.Key_K[\s\S]{0,60}root\.copyField\("ssh-private-key"\)/)
+  assert.match(source, /ctrl && event\.key === Qt\.Key_K[\s\S]{0,60}root\.copyField\("ssh-public-key"\)/)
+  assert.match(source, /mouse\.button === Qt\.RightButton \|\| mouse\.button === Qt\.MiddleButton[\s\S]{0,60}root\.copySecondary\(\)[\s\S]{0,40}root\.copyPrimary\(\)/)
 })
