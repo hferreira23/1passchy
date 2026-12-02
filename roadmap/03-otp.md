@@ -43,6 +43,46 @@ panel clones two maps and invalidates bindings for each code.
 old replies and failed batches never repopulate state. Measure first visible
 code latency and map publication count before and after.
 
+### T2 implementation note
+
+- **Status:** Implemented in `Panel.qml` (`applyBatchLine`, `finishBatch`,
+  `clearPendingBatch`, `applyIndex`, `batchProc`) with regression coverage in
+  `tests/panel.test.cjs` exercising the actual `SplitParser.onRead`,
+  `batchProc.onExited`, and `indexProc.onExited` handlers from source. Bridge
+  protocol, request selection/cap, polling, and copy paths are unchanged;
+  production `1.0.1` is untouched.
+- **Behavior:** Valid requested `vaultId:itemId` code lines are buffered in
+  bounded batch-local state on `batchProc` (never eligible for fast copy) and
+  published once on normal exit (`exitCode === 0 && exitStatus === 0`, with
+  missing/non-zero `exitStatus` rejected) after a valid terminal
+  `{"ok":true,"count":N}` summary (where `N` is requested count and returned
+  items may be a valid subset). Publication rechecks current generation, scope,
+  configured account, and actual clock OTP window. Pending and displayed code
+  state are both cleared on close, lock/auth failure, scope change (including
+  `applyIndex` adopting a different nonempty scope), account change, or
+  rollover; non-auth batch errors, malformed/unsolicited lines,
+  missing/malformed summaries, and non-zero/missing exit statuses discard only
+  pending batch state while retaining already-displayed current-window codes.
+- **Deterministic map publication counts (verified in `tests/panel.test.cjs`):**
+  - 24/24 cold batch: `48` → `2` map assignments (`24` → `1` logical
+    publication), `552` → `0` cloned existing map entries.
+  - 24/24 merging into 24 same-window codes: `48` → `2` map assignments,
+    `1704` → `48` cloned existing entries.
+  - 12/24 valid subset (cold): `24` → `2` map assignments, `132` → `0` cloned
+    existing entries.
+- **Exploratory synthetic Node timing comparison (not publicly reproducible
+  from this repository — run via an uncommitted local Node script comparing the
+  pre-T2 per-code map-cloning logic against the extracted `Panel.qml` batch
+  handlers in identical `vm.createContext` realms, `200` warmup + `2000` timed
+  runs/scenario; pure Node JS reply-to-publication timing only, NOT Qt/QML
+  delegate binding invalidation, layout/frame time, or live `op`
+  first-visible-code latency):**
+  - 24/24 cold batch: median `162.96 µs` → `127.91 µs`.
+  - 24/24 merging into 24 same-window codes: median `420.64 µs` → `141.51 µs`.
+  - 12/24 valid subset (cold): median `59.59 µs` → `64.40 µs` (`+4.81 µs`
+    slower in pure JS due to per-line validation overhead when QML binding
+    invalidation is absent — not a universal pure-JS speedup).
+
 ## T3 — Separate countdown and fetch scheduling
 
 **Priority:** P1 · **Depends on:** T1 and T2
