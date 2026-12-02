@@ -163,7 +163,24 @@ Configured in **Setup → Plugins**, as declared by `manifest.json`:
 | Item index cache (`indexTtlMinutes`) | `15` minutes | Range 1–1440; cached reads still require live authorization. |
 | Show vault name (`showVault`) | `false` | Include the vault in row subtitles. |
 | Max results (`maxResults`) | `200` | Range 20–1000; limits rendered matches, not indexed items. |
-| 1Password account (`account`) | empty | Optional account shorthand, sign-in address, account ID, or user ID; otherwise uses the CLI default or `OP_ACCOUNT`. |
+| 1Password account (`account`) | empty | Optional account shorthand, sign-in address, account ID, or user ID; otherwise uses `OP_ACCOUNT` or the CLI default. |
+
+Setting **1Password account** explicitly is optional. Any non-empty selector —
+either the plugin's `account` setting or a non-empty `OP_ACCOUNT` environment
+variable when the plugin setting is empty — is passed to `op-bridge` as an
+explicit selector and, once verified, can reuse the pinned identity in private
+`auth.ctx` on warm reopens within the TTL so only the mandatory live vault check
+(`op vault list --cache=false`) runs. Only when no selector is configured (both
+plugin `account` empty and `OP_ACCOUNT` unset/empty) does the bridge always
+re-resolve the active identity on reopen.
+
+The panel sets the `"Indexing…"` / `"Indexing vault"` status whenever a new
+`op-bridge index` request starts — including during the mandatory live access
+check on a cached warm reopen — and displays no cached rows until live
+authorization succeeds. (If the panel is reopened while an older index request
+is still in flight, it waits for the old request to exit before queuing a fresh
+non-forced load.) Seeing `"Indexing"` therefore does not by itself mean
+`op item list` is running.
 
 Changing the account while open clears the current view and blocks item actions
 until the new scope loads. Already-running CLI requests cannot be revoked
@@ -442,6 +459,24 @@ shell plugins; save other work as appropriate.
   `Ctrl+R`. Codes arrive asynchronously in batches of up to 24 OTP items.
 - **URL does not open:** use two intentional presses within four seconds on the
   same selection; only credential-free HTTP(S) destinations are supported.
+- **Panel shows "Indexing" on reopen:** `Panel.qml` sets `"Indexing…"` /
+  `"Indexing vault"` when a new `op-bridge index` request starts (including the
+  mandatory live access check on a cache hit with zero `op item list` calls),
+  and shows no cached rows before live authorization succeeds. Reopening while
+  an older request is still running waits for it to exit before queuing a fresh
+  load. An explicit selector (the optional **1Password account** setting, or a
+  non-empty `OP_ACCOUNT` when the plugin setting is empty) can reuse a verified
+  pinned identity on warm reopens, while the mandatory live vault check still
+  runs; only no selector always re-resolves identity. Prefer the offline
+  synthetic benchmark (`python3 -B tests/bench_otp_copy.py --startup --smoke`,
+  see [Development](#development)) for local testing. If you run a manual bridge
+  check, note that it is a **separate new request** (not a passive observation
+  of an earlier panel open) and can itself refresh or invalidate the cache;
+  match your plugin's `indexTtlMinutes` (in seconds; default `900`) and pass
+  global `--account SELECTOR` **before** `index` when an account is configured:
+  `./op-bridge [--account SELECTOR] index <ttlSeconds> | jq '{ok, cached, code, needsSweep, itemCount: ((.items // []) | length)}'`.
+  Do not share raw `op-bridge` stdout or private runtime files (`index.json`,
+  `probes.json`, `auth.ctx`, `cache.gen`) in logs or bug reports.
 - **Edits seem ignored:** an instantiated QML panel may retain old code.
   Validate the installed checkout and use `omarchy restart shell` when safe.
 
