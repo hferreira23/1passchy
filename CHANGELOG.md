@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.2](https://github.com/hferreira23/1passchy/compare/1.0.1...1.0.2) (2026-12-02)
+
+
+### Performance Improvements
+
+* **otp:** publish validated code batches once ([#14](https://github.com/hferreira23/1passchy/issues/14)) ([465fc18](https://github.com/hferreira23/1passchy/commit/465fc18dd414560f33da271c1179b9ad3ba58bf2))
+
+
+### Tests
+
+* **panel:** cover warm reopen authorization boundaries ([#12](https://github.com/hferreira23/1passchy/issues/12)) ([6e52a63](https://github.com/hferreira23/1passchy/commit/6e52a635bfa5dab33647bdd4bbbb28e7b0ce1b84))
+* **perf:** add synthetic panel startup baselines ([#10](https://github.com/hferreira23/1passchy/issues/10)) ([b948221](https://github.com/hferreira23/1passchy/commit/b9482219904c760aa1ab00f4079bda25ac371a10))
+
 ## [1.0.1](https://github.com/hferreira23/1passchy/compare/1.0.0...1.0.1) (2026-12-01)
 
 
