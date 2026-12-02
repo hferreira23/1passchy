@@ -600,6 +600,7 @@ elif [[ "$1 $2" == "user get" ]]; then
   [[ "${TEST_USER_GET_FAIL:-0}" == 0 ]] || exit 1
   printf '{"id":"%s","email":"user@example.com"}' "$USER"
 elif [[ "$1 $2" == "vault list" ]]; then
+  [[ -z "${TEST_VAULT_SLEEP:-}" ]] || sleep "$TEST_VAULT_SLEEP"
   [[ "$LOCKED" == 0 ]] || exit 1
   if [[ -n "$VAULT2" ]]; then
     printf '[{"id":"%s","name":"Private"},{"id":"%s","name":"Shared"}]' "$VAULT" "$VAULT2"
@@ -611,7 +612,11 @@ elif [[ "$1 $2" == "item list" ]]; then
   [[ -z "${TEST_LIST_WAIT:-}" ]] || { while [[ ! -f "$TEST_LIST_WAIT" ]]; do sleep 0.02; done; }
   [[ "${TEST_LIST_FAIL:-0}" == 0 ]] || exit 1
   [[ -z "${TEST_LOCK_AFTER_LIST:-}" ]] || touch "$TEST_LOCK_AFTER_LIST"
-  printf '[{"id":"test","title":"Example","vault":{"id":"%s","name":"Private"},"urls":[{"primary":true,"href":"https://example.com/path?token=secret"}]}]' "$VAULT"
+  if [[ "${TEST_VAULT2_ITEM:-0}" == 1 && -n "$VAULT2" ]]; then
+    printf '[{"id":"test","title":"Example","vault":{"id":"%s","name":"Private"},"urls":[{"primary":true,"href":"https://example.com/path?token=secret"}]},{"id":"test2","title":"SharedItem","vault":{"id":"%s","name":"Shared"},"urls":[{"primary":true,"href":"https://shared.example/path"}]}]' "$VAULT" "$VAULT2"
+  else
+    printf '[{"id":"test","title":"Example","vault":{"id":"%s","name":"Private"},"urls":[{"primary":true,"href":"https://example.com/path?token=secret"}]}]' "$VAULT"
+  fi
 elif [[ "$1 $2" == "item get" ]]; then
   if [[ "$3" == "-" ]]; then
     cat > "$TEST_OP_STDIN"
@@ -1215,6 +1220,142 @@ fi
         self.assertFalse((self.state / "index.json").exists())
         self.assertFalse((self.state / "probes.json").exists())
         self.assertFalse((self.state / "auth.ctx").exists())
+
+    def test_warm_reopen_call_budgets_and_fail_closed_invalidation(self):
+        op_log = self.directory / "op.log"
+
+        def reset_log():
+            if op_log.exists():
+                op_log.unlink()
+
+        def logged_calls():
+            if not op_log.exists():
+                return []
+            return [line.strip() for line in op_log.read_text().splitlines() if line.strip()]
+
+        # 1. Automatic unambiguous desktop integration: prime once, then repeated
+        # warm reopens hit cache with account list + vault list only (no item list).
+        res_cold, cold = self.bridge("index", TEST_WHOAMI_FAIL="1")
+        self.assertEqual(res_cold.returncode, 0, res_cold.stderr)
+        self.assertFalse(cold["cached"])
+        self.assertTrue((self.state / "index.json").exists())
+        self.assertTrue((self.state / "auth.ctx").exists())
+
+        for _ in range(2):
+            reset_log()
+            res_warm, warm = self.bridge("index", TEST_WHOAMI_FAIL="1")
+            self.assertEqual(res_warm.returncode, 0, res_warm.stderr)
+            self.assertTrue(warm["cached"])
+            self.assertEqual(warm["scope"], cold["scope"])
+            self.assertEqual(warm["items"], cold["items"])
+            calls = logged_calls()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertTrue(calls[0].startswith("account list "))
+            self.assertTrue(calls[1].startswith("vault list "))
+            self.assertFalse(any(c.startswith("item list ") for c in calls), calls)
+
+        # 2. Explicit verified account: prime once, then repeated warm reopens
+        # hit cache with vault list only (no account list, no item list).
+        res_pin_cold, pin_cold = self.bridge(
+            "--account", "work.1password.com", "index",
+            TEST_WHOAMI_FAIL="1", TEST_ACCOUNT_LIST_MULTI="1",
+        )
+        self.assertEqual(res_pin_cold.returncode, 0, res_pin_cold.stderr)
+        self.assertFalse(pin_cold["cached"])
+        self.assertEqual(pin_cold["accountRef"], "USER2")
+
+        for _ in range(2):
+            reset_log()
+            res_pin_warm, pin_warm = self.bridge(
+                "--account", "work.1password.com", "index",
+                TEST_WHOAMI_FAIL="1", TEST_ACCOUNT_LIST_MULTI="1",
+            )
+            self.assertEqual(res_pin_warm.returncode, 0, res_pin_warm.stderr)
+            self.assertTrue(pin_warm["cached"])
+            self.assertEqual(pin_warm["scope"], pin_cold["scope"])
+            self.assertEqual(pin_warm["accountRef"], "USER2")
+            calls = logged_calls()
+            self.assertEqual(len(calls), 1, calls)
+            self.assertTrue(calls[0].startswith("vault list --format=json --cache=false --account=USER2"))
+            self.assertFalse(any(c.startswith("item list ") for c in calls), calls)
+
+        # 3. Live auth timeout fails closed: sole pinned vault-list call times out,
+        # no rows, no item list, and seeded index/probes/auth.ctx are all invalidated.
+        res_probe, _ = self.bridge(
+            "--account", "work.1password.com", "--vault", "vault", "probe", "test",
+            TEST_WHOAMI_FAIL="1", TEST_ACCOUNT_LIST_MULTI="1",
+        )
+        self.assertEqual(res_probe.returncode, 0, res_probe.stderr)
+        self.assertTrue((self.state / "index.json").exists())
+        self.assertTrue((self.state / "probes.json").exists())
+        self.assertTrue((self.state / "auth.ctx").exists())
+
+        reset_log()
+        res_to, pay_to = self.bridge(
+            "--account", "work.1password.com", "index",
+            TEST_WHOAMI_FAIL="1", TEST_ACCOUNT_LIST_MULTI="1",
+            OP_AUTH_TIMEOUT="0.15", TEST_VAULT_SLEEP="0.6",
+        )
+        self.assertNotEqual(res_to.returncode, 0)
+        self.assertFalse(pay_to["ok"])
+        self.assertEqual(pay_to["code"], "locked")
+        self.assertEqual(pay_to["error"], "1Password CLI timed out")
+        self.assertNotIn("items", pay_to)
+        calls = logged_calls()
+        self.assertEqual(len(calls), 1, calls)
+        self.assertTrue(calls[0].startswith("vault list --format=json --cache=false --account=USER2"))
+        self.assertFalse((self.state / "index.json").exists())
+        self.assertFalse((self.state / "probes.json").exists())
+        self.assertFalse((self.state / "auth.ctx").exists())
+
+        # 4. Removed vault: no old rows survive; refreshes under new scope and then hits cache.
+        res_two, two = self.bridge(
+            "index", TEST_VAULT="vault", TEST_VAULT2="vault2", TEST_VAULT2_ITEM="1",
+        )
+        self.assertEqual(res_two.returncode, 0, res_two.stderr)
+        self.assertFalse(two["cached"])
+        self.assertEqual({item["id"] for item in two["items"]}, {"test", "test2"})
+
+        reset_log()
+        res_one, one = self.bridge("index", TEST_VAULT="vault", TEST_VAULT2_ITEM="1")
+        self.assertEqual(res_one.returncode, 0, res_one.stderr)
+        self.assertFalse(one["cached"])
+        self.assertNotEqual(one["scope"], two["scope"])
+        self.assertEqual([item["id"] for item in one["items"]], ["test"])
+        self.assertEqual(sum(1 for c in logged_calls() if c.startswith("item list ")), 1)
+
+        reset_log()
+        res_one_warm, one_warm = self.bridge("index", TEST_VAULT="vault", TEST_VAULT2_ITEM="1")
+        self.assertEqual(res_one_warm.returncode, 0, res_one_warm.stderr)
+        self.assertTrue(one_warm["cached"])
+        self.assertEqual(one_warm["scope"], one["scope"])
+        self.assertEqual(sum(1 for c in logged_calls() if c.startswith("item list ")), 0)
+
+        # 5. Generation mismatch and invalid v2 envelope cause deliberate miss and clean refresh.
+        index_path = self.state / "index.json"
+        envelope = json.loads(index_path.read_text())
+        envelope["generation"] = int(envelope["generation"]) + 99
+        index_path.write_text(json.dumps(envelope))
+        os.chmod(index_path, 0o600)
+
+        reset_log()
+        res_gen, pay_gen = self.bridge("index", TEST_VAULT="vault")
+        self.assertEqual(res_gen.returncode, 0, res_gen.stderr)
+        self.assertFalse(pay_gen["cached"])
+        self.assertEqual([item["id"] for item in pay_gen["items"]], ["test"])
+        self.assertEqual(sum(1 for c in logged_calls() if c.startswith("item list ")), 1)
+
+        bad_env = json.loads(index_path.read_text())
+        bad_env["version"] = 999
+        index_path.write_text(json.dumps(bad_env))
+        os.chmod(index_path, 0o600)
+
+        reset_log()
+        res_env, pay_env = self.bridge("index", TEST_VAULT="vault")
+        self.assertEqual(res_env.returncode, 0, res_env.stderr)
+        self.assertFalse(pay_env["cached"])
+        self.assertEqual([item["id"] for item in pay_env["items"]], ["test"])
+        self.assertEqual(sum(1 for c in logged_calls() if c.startswith("item list ")), 1)
 
     def test_updater_commands_removed(self):
         for command in ("update-apply", "update-check"):

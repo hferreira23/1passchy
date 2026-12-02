@@ -43,6 +43,7 @@ function panel(overrides = {}) {
     root.indexedConfiguredAccount = root.configuredAccount
   const launched = []
   const copyStdinWrites = []
+  const deferredCalls = []
   let pointerGateResets = 0
   const positionedAt = []
   const statusTimer = { restart() { statusRestarts++ } }
@@ -61,12 +62,15 @@ function panel(overrides = {}) {
     abortedReason: "", running: false, stdinEnabled: false, command: [],
     write(data) { copyStdinWrites.push(String(data)) }
   }
+  const indexOut = { text: "" }
   const context = vm.createContext({
     root, Model, searchField: { text: "" },
     statusTimer, probeTimer, urlConfirmTimer, pointerGate, listView,
     ListView: { Contain: "Contain" },
+    Qt: { callLater(fn) { deferredCalls.push(fn) } },
     batchProc: { windowAtStart: root.otpWindow, generation: 3, scope: root.vaultScope, running: false },
-    indexProc: { generation: 3, configuredAccount: root.configuredAccount, running: false },
+    indexProc: { generation: 3, configuredAccount: root.configuredAccount, running: false, command: [] },
+    indexOut,
     probeProc: { generation: 3, scope: root.vaultScope, running: false },
     sweepProc: { running: false, generation: 3, scope: root.vaultScope },
     copyProc,
@@ -95,11 +99,32 @@ function panel(overrides = {}) {
     vm.runInContext(source.slice(start, end + 1), context)
     root[name] = context[name]
   }
+  const indexExitedStart = source.indexOf("onExited:", source.indexOf("id: indexProc"))
+  assert.notEqual(indexExitedStart, -1, "missing indexProc onExited handler")
+  let indexExitedEnd = source.indexOf("{", indexExitedStart)
+  let indexExitedDepth = 1
+  while (indexExitedDepth) {
+    const ch = source[++indexExitedEnd]
+    if (ch === "{") indexExitedDepth++
+    if (ch === "}") indexExitedDepth--
+  }
+  const indexExitedBody = source.slice(source.indexOf("{", indexExitedStart) + 1, indexExitedEnd)
+
   root.nowMs = () => clock
   root.close = () => { root.opened = false; root.forgetVault() }
   return {
-    root, context, launched, copyStdinWrites, positionedAt,
+    root, context, launched, copyStdinWrites, positionedAt, deferredCalls,
     advance(ms) { clock += ms },
+    exitIndexProc(text) {
+      context.indexProc.running = false
+      indexOut.text = text
+      vm.runInContext(`(function () { ${indexExitedBody} })()`, context)
+    },
+    flushCallLater() {
+      const queued = deferredCalls.splice(0, deferredCalls.length)
+      for (const fn of queued) fn()
+      return queued.length
+    },
     get statusRestarts() { return statusRestarts },
     get probeRestarts() { return probeRestarts },
     get urlTimerRunning() { return urlTimerRunning },
@@ -724,4 +749,117 @@ test("secret list uses Omarchy WheelScroll and PointerMoveGate to improve scroll
   assert.match(source, /if\s*\(pointerGate\.moved\(loginZone,\s*mouse\)\)\s*root\.selectedIndex\s*=\s*row\.index/)
   assert.match(source, /if\s*\(pointerGate\.moved\(otpZone,\s*mouse\)\)\s*root\.selectedIndex\s*=\s*row\.index/)
   assert.doesNotMatch(source, /onContainsMouseChanged:\s*if\s*\(containsMouse\)\s*root\.selectedIndex/)
+})
+
+test("indexProc onExited ignores stale close/reopen replies (success and error) and schedules one non-forced reload", () => {
+  for (const staleReply of [
+    '{"ok":true,"scope":"scope-old","accountRef":"USER1","items":[{"id":"stale","vaultId":"v1","title":"Stale"}]}',
+    '{"ok":false,"code":"locked","error":"stale lock error"}'
+  ]) {
+    const state = panel({ opened: true, vaultScope: "", records: [] })
+    const { root, context } = state
+
+    // Initial open starts a non-forced index request.
+    root.loadIndex(false)
+    assert.equal(context.indexProc.running, true)
+    assert.equal(context.indexProc.generation, 3)
+    assert.equal(root.indexing, true)
+    assert.deepEqual(Array.from(context.indexProc.command), ["/plugin/op-bridge", "index", "900"])
+
+    // Close and immediately reopen while the first request is still in flight.
+    root.close()
+    assert.equal(root.vaultGeneration, 4)
+    assert.equal(root.records.length, 0)
+    assert.equal(root.indexing, false)
+
+    root.opened = true
+    root.loadIndex(false)
+    assert.equal(context.indexProc.running, true)
+    assert.equal(context.indexProc.generation, 3)
+    assert.equal(root.records.length, 0)
+
+    // Old in-flight request exits: reply is ignored and exactly one deferred retry is queued.
+    state.exitIndexProc(staleReply)
+    assert.equal(root.records.length, 0)
+    assert.equal(root.vaultScope, "")
+    assert.equal(root.statusIsError, false)
+    assert.equal(state.deferredCalls.length, 1)
+
+    // Draining Qt.callLater starts one non-forced replacement at generation 4; still no rows yet.
+    assert.equal(state.flushCallLater(), 1)
+    assert.equal(context.indexProc.running, true)
+    assert.equal(context.indexProc.generation, 4)
+    assert.equal(root.indexing, true)
+    assert.equal(root.records.length, 0)
+    assert.deepEqual(Array.from(context.indexProc.command), ["/plugin/op-bridge", "index", "900"])
+    assert.equal(Array.from(context.indexProc.command).includes("--refresh"), false)
+
+    // Current verified reply populates rows and schedules no further retry.
+    state.exitIndexProc('{"ok":true,"scope":"scope-cur","accountRef":"USER1","needsSweep":false,"items":[{"id":"fresh","vaultId":"v1","title":"Fresh"}]}')
+    assert.equal(root.indexing, false)
+    assert.equal(root.vaultScope, "scope-cur")
+    assert.equal(root.records.length, 1)
+    assert.equal(root.records[0].id, "fresh")
+    assert.equal(state.deferredCalls.length, 0)
+  }
+
+  // If the panel stays closed when the old request exits, no retry is scheduled.
+  const closed = panel({ opened: true, vaultScope: "", records: [] })
+  closed.root.loadIndex(false)
+  closed.root.close()
+  closed.exitIndexProc('{"ok":true,"scope":"scope-old","accountRef":"USER1","items":[{"id":"stale","vaultId":"v1","title":"Stale"}]}')
+  assert.equal(closed.root.records.length, 0)
+  assert.equal(closed.deferredCalls.length, 0)
+})
+
+test("indexProc onExited ignores stale replies after in-flight account change and schedules one non-forced reload for new account", () => {
+  for (const staleReply of [
+    '{"ok":true,"scope":"scope-personal","accountRef":"USER1","items":[{"id":"personal","vaultId":"v1","title":"Personal"}]}',
+    '{"ok":false,"code":"locked","error":"old account locked"}'
+  ]) {
+    const state = panel({ opened: true, configuredAccount: "", indexedConfiguredAccount: "", vaultScope: "", records: [] })
+    const { root, context } = state
+
+    root.loadIndex(false)
+    assert.equal(context.indexProc.running, true)
+    assert.equal(context.indexProc.generation, 3)
+    assert.equal(context.indexProc.configuredAccount, "")
+
+    // Account changes while indexProc is still running: clears state, bumps generation, defers reload.
+    root.configuredAccount = "work.1password.com"
+    root.handleConfiguredAccountChanged()
+    assert.equal(root.vaultGeneration, 4)
+    assert.equal(root.records.length, 0)
+    assert.equal(root.statusIsError, false)
+    assert.equal(context.indexProc.running, true)
+    assert.equal(context.indexProc.generation, 3)
+
+    // Old request exits: reply is ignored, panel keeps no rows, and exactly one deferred retry is queued.
+    state.exitIndexProc(staleReply)
+    assert.equal(root.records.length, 0)
+    assert.equal(root.vaultScope, "")
+    assert.equal(root.statusIsError, false)
+    assert.equal(state.deferredCalls.length, 1)
+
+    // Deferred retry launches one non-forced index for the new configuredAccount.
+    assert.equal(state.flushCallLater(), 1)
+    assert.equal(context.indexProc.running, true)
+    assert.equal(context.indexProc.generation, 4)
+    assert.equal(context.indexProc.configuredAccount, "work.1password.com")
+    assert.equal(root.records.length, 0)
+    assert.deepEqual(
+      Array.from(context.indexProc.command),
+      ["/plugin/op-bridge", "--account", "work.1password.com", "index", "900"]
+    )
+    assert.equal(Array.from(context.indexProc.command).includes("--refresh"), false)
+
+    // Verified reply for the new account populates rows without queuing another reload.
+    state.exitIndexProc('{"ok":true,"scope":"scope-work","accountRef":"USER2","needsSweep":false,"items":[{"id":"work1","vaultId":"v2","title":"Work"}]}')
+    assert.equal(root.vaultScope, "scope-work")
+    assert.equal(root.accountRef, "USER2")
+    assert.equal(root.indexedConfiguredAccount, "work.1password.com")
+    assert.equal(root.records.length, 1)
+    assert.equal(root.records[0].id, "work1")
+    assert.equal(state.deferredCalls.length, 0)
+  }
 })
