@@ -119,6 +119,34 @@ Panel {
   // narrowed; clicking them still copies via fresh `op` fallback.
   readonly property int codeFetchLimit: 24
 
+  function currentOtpWindow() {
+    return Math.floor(root.nowMs() / (root.otpPeriod * 1000))
+  }
+
+  function clearPendingBatch() {
+    batchProc.requestedKeys = ({})
+    batchProc.requestedCount = 0
+    batchProc.pendingCodes = ({})
+    batchProc.pendingCount = 0
+    batchProc.summaryReceived = false
+    batchProc.batchInvalid = true
+  }
+
+  function isBatchAuthContextCurrent() {
+    return root.isCurrentReply(batchProc)
+      && root.vaultScope !== ""
+      && batchProc.scope === root.vaultScope
+      && batchProc.configuredAccount === root.configuredAccount
+      && root.indexedConfiguredAccount === root.configuredAccount
+  }
+
+  function isValidBatchCode(code) {
+    return typeof code === "string"
+      && code.length > 0
+      && code.length <= 64
+      && !/[\s\x00-\x1f\x7f]/.test(code)
+  }
+
   function tickOtp() {
     var now = root.nowMs() / 1000
     root.otpRemaining = root.otpPeriod - (now % root.otpPeriod)
@@ -129,6 +157,7 @@ Panel {
       root.codes = ({})        // everything on screen just expired
       root.codeWindows = ({})
       root.codesAsked = ({})
+      root.clearPendingBatch()
     }
     root.syncCodes()
   }
@@ -138,6 +167,7 @@ Panel {
     root.codeWindows = ({})
     root.codesAsked = ({})
     root.codesDirty = false
+    root.clearPendingBatch()
   }
 
   // Called from the 200ms tick; the early-outs make the common case (nothing
@@ -147,27 +177,38 @@ Panel {
     if (!root.opened) return
     if (root.vaultScope === "" || root.indexedConfiguredAccount !== root.configuredAccount) return
     if (batchProc.running) { root.codesDirty = true; return }
+    if (root.currentOtpWindow() !== root.otpWindow) return
 
     var wanted = []
-    for (var i = 0; i < root.results.length && wanted.length < root.codeFetchLimit; i++) {
-      var item = root.results[i]
-      var key = Model.itemKey(item)
-      var probe = root.probes[key]
+    var requested = {}
+    for (let i = 0; i < root.results.length && wanted.length < root.codeFetchLimit; i++) {
+      let item = root.results[i]
+      let key = Model.itemKey(item)
+      let probe = root.probes[key]
       if (!probe || probe.hasOtp !== true) continue
       if (root.codes[key] !== undefined) continue
       if (root.codesAsked[key] === root.otpWindow) continue
+      if (Object.prototype.hasOwnProperty.call(requested, key)) continue
+      requested[key] = true
       wanted.push(key)
     }
     if (wanted.length === 0) return
 
     var asked = {}
-    for (var askedKey in root.codesAsked) asked[askedKey] = root.codesAsked[askedKey]
-    for (var w = 0; w < wanted.length; w++) asked[wanted[w]] = root.otpWindow
+    for (let askedKey in root.codesAsked) asked[askedKey] = root.codesAsked[askedKey]
+    for (let w = 0; w < wanted.length; w++) asked[wanted[w]] = root.otpWindow
     root.codesAsked = asked
 
     batchProc.windowAtStart = root.otpWindow
     batchProc.generation = root.vaultGeneration
     batchProc.scope = root.vaultScope
+    batchProc.configuredAccount = root.configuredAccount
+    batchProc.requestedKeys = requested
+    batchProc.requestedCount = wanted.length
+    batchProc.pendingCodes = ({})
+    batchProc.pendingCount = 0
+    batchProc.summaryReceived = false
+    batchProc.batchInvalid = false
     batchProc.command = root.bridgeArgs(["otp-batch"].concat(wanted), {
       pinnedAccount: root.accountRef,
       expectedScope: root.vaultScope
@@ -176,36 +217,110 @@ Panel {
   }
 
   function applyBatchLine(line) {
-    if (!root.isCurrentReply(batchProc) || batchProc.scope !== root.vaultScope) return
-    var payload = Model.parseJson(line, null)
-    if (!payload) return
+    var trimmed = String(line === undefined || line === null ? "" : line).trim()
+    if (trimmed === "") return
+    if (!root.isBatchAuthContextCurrent()) {
+      root.clearPendingBatch()
+      return
+    }
+    var payload = Model.parseJson(trimmed, null)
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      root.clearPendingBatch()
+      return
+    }
     if (payload.ok === false) {
+      root.clearPendingBatch()
       if (root.isAuthFailureCode(payload.code)) {
         root.forgetVault()
         root.setStatus(payload.error || "1Password session changed — Ctrl+R to reload", true)
       }
       return
     }
-    if (payload.id !== undefined && payload.code !== undefined)
-      root.applyCode(payload)
+    if (batchProc.batchInvalid) return
+    if (batchProc.windowAtStart !== root.otpWindow
+        || batchProc.windowAtStart !== root.currentOtpWindow()) {
+      root.clearPendingBatch()
+      return
+    }
+    if (payload.ok === true) {
+      if (batchProc.summaryReceived
+          || payload.id !== undefined || payload.code !== undefined
+          || typeof payload.count !== "number" || !isFinite(payload.count)
+          || Math.floor(payload.count) !== payload.count
+          || batchProc.requestedCount <= 0
+          || payload.count !== batchProc.requestedCount) {
+        root.clearPendingBatch()
+        return
+      }
+      batchProc.summaryReceived = true
+      return
+    }
+    if (batchProc.summaryReceived || payload.ok !== undefined) {
+      root.clearPendingBatch()
+      return
+    }
+    if (typeof payload.id !== "string" || payload.id === "" || payload.id.indexOf(":") !== -1
+        || typeof payload.vaultId !== "string" || payload.vaultId === "" || payload.vaultId.indexOf(":") !== -1
+        || !root.isValidBatchCode(payload.code)) {
+      root.clearPendingBatch()
+      return
+    }
+    var key = Model.itemKey(payload)
+    if (!Object.prototype.hasOwnProperty.call(batchProc.requestedKeys, key)
+        || batchProc.requestedKeys[key] !== true) {
+      root.clearPendingBatch()
+      return
+    }
+    if (!Object.prototype.hasOwnProperty.call(batchProc.pendingCodes, key)) {
+      if (batchProc.pendingCount >= root.codeFetchLimit
+          || batchProc.pendingCount >= batchProc.requestedCount) {
+        root.clearPendingBatch()
+        return
+      }
+      batchProc.pendingCount++
+    }
+    batchProc.pendingCodes[key] = payload.code
   }
 
-  function applyCode(payload) {
-    // A batch started before a window roll may deliver codes computed for the
-    // old window; those are dropped and re-requested rather than shown stale.
-    if (batchProc.windowAtStart !== root.otpWindow || !root.opened
-        || batchProc.generation !== root.vaultGeneration
-        || batchProc.scope !== root.vaultScope) return
-    var key = Model.itemKey(payload)
-    if (key === "") return
-    var next = {}
-    for (var existing in root.codes) next[existing] = root.codes[existing]
-    next[key] = String(payload.code)
-    var nextWin = {}
-    for (var winKey in root.codeWindows) nextWin[winKey] = root.codeWindows[winKey]
-    nextWin[key] = batchProc.windowAtStart
-    root.codeWindows = nextWin
-    root.codes = next
+  function finishBatch(exitCode, exitStatus) {
+    var pending = batchProc.pendingCodes
+    var pendingCount = batchProc.pendingCount
+    var batchWindow = batchProc.windowAtStart
+    var canPublish = exitCode === 0
+      && exitStatus === 0
+      && !batchProc.batchInvalid
+      && batchProc.summaryReceived
+      && pendingCount > 0
+      && root.isBatchAuthContextCurrent()
+      && batchWindow === root.otpWindow
+      && batchWindow === root.currentOtpWindow()
+
+    root.clearPendingBatch()
+
+    if (canPublish) {
+      let nextCodes = {}
+      let nextWindows = {}
+      for (let existing in root.codes) {
+        if (Object.prototype.hasOwnProperty.call(root.codes, existing)
+            && root.codeWindows[existing] === batchWindow) {
+          nextCodes[existing] = root.codes[existing]
+          nextWindows[existing] = batchWindow
+        }
+      }
+      for (let key in pending) {
+        if (Object.prototype.hasOwnProperty.call(pending, key)) {
+          nextCodes[key] = pending[key]
+          nextWindows[key] = batchWindow
+        }
+      }
+      root.codeWindows = nextWindows
+      root.codes = nextCodes
+    }
+
+    if (root.codesDirty) {
+      root.codesDirty = false
+      Qt.callLater(root.syncCodes)
+    }
   }
 
   readonly property string heroMeta: {
@@ -352,6 +467,9 @@ Panel {
     if (root.statusIsError) {
       root.statusMessage = ""
       root.statusIsError = false
+    }
+    if (root.vaultScope !== "" && payload.scope !== root.vaultScope) {
+      root.dropCodes()
     }
     root.vaultScope = payload.scope
     root.accountRef = typeof payload.accountRef === "string" ? payload.accountRef : ""
@@ -839,22 +957,28 @@ Panel {
     }
   }
 
-  // Codes stream in one JSON line per verified vault+item as `op` produces them.
+  // Codes arrive as verified vault+item JSON lines followed by a terminal
+  // {"ok":true,"count":N} summary; buffered in batch-local state and published
+  // once on successful exit.
   Process {
     id: batchProc
     property int generation: -1
     property string scope: ""
+    property string configuredAccount: ""
     property int windowAtStart: 0
+    property var requestedKeys: ({})
+    property int requestedCount: 0
+    property var pendingCodes: ({})
+    property int pendingCount: 0
+    property bool summaryReceived: false
+    property bool batchInvalid: true
     running: false
     command: []
     stdout: SplitParser {
       onRead: function (line) { root.applyBatchLine(line) }
     }
-    onExited: {
-      if (root.codesDirty) {
-        root.codesDirty = false
-        Qt.callLater(root.syncCodes)
-      }
+    onExited: function (exitCode, exitStatus) {
+      root.finishBatch(exitCode, exitStatus)
     }
   }
 
